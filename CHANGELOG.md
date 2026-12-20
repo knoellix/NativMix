@@ -2,6 +2,15 @@
 
 All notable changes to NativMix are documented in this file.
 
+## v1.1.4
+
+- Feat: Settings → **MIDI Actions** — bind Play/Pause, Next, Previous, and Stop; Linux/Flatpak MPRIS, Windows SMTC
+- Feat: MIDI Actions user commands — named shell lines, Learn, 500 ms cooldown per command; Linux `/bin/sh -c`, Windows `cmd.exe /c`, Flatpak `flatpak-spawn --host`
+- Feat: Mute, media, and command Learn accept MIDI Note On (velocity > 0) as well as CC 127; Learn buttons keep the MIDI channel 1–16 menu
+- Fix: TeamSpeak is no longer identified as Microsoft Teams
+- Fix: Flatpak streams keep PipeWire names when host PIDs collide
+- UX: Crossfader track stays neutral without a left fill
+
 ## v1.1.3
 
 - Fix (#40): Discord/Electron streams labeled **WEBRTC VoiceEngine** / **Chromium** on Pulse/PipeWire resolve to Discord via config-path / open-FD hints (`~/.config/discord`)

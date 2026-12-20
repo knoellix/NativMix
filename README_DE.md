@@ -114,6 +114,12 @@ flatpak run net.knoellix.NativMix
 
 ## Update-Verlauf
 
+**v1.1.4**
+
+- Feat: MIDI Actions — Play/Pause, Next, Previous, Stop sowie benannte User-Befehle mit 500-ms-Cooldown
+- Feat: Mute-/Media-/Command-Learn akzeptiert Note On zusätzlich zu CC 127
+- Fix: TeamSpeak vs. Microsoft Teams; Flatpak-Streamnamen bei kollidierenden Host-PIDs
+
 **v1.1.3**
 
 - Fix: Discord als WEBRTC VoiceEngine / Chromium wird über `~/.config/discord`-Hinweise erkannt (#40)

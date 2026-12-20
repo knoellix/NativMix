@@ -1,3 +1,11 @@
+nativmix (1.1.4) unstable; urgency=medium
+
+  * Feat: MIDI Actions media transport and named user commands with 500 ms cooldown
+  * Feat: Mute/media/command Learn accepts Note On as well as CC 127
+  * Fix: TeamSpeak vs Microsoft Teams; Flatpak stream names when host PIDs collide
+
+ -- Christian Möllmann <moellix@knoellix.net>  Sun, 20 Dec 2026 10:20:00 +0100
+
 nativmix (1.1.3) unstable; urgency=medium
 
   * Fix: Discord/Electron WEBRTC VoiceEngine / Chromium streams resolve via config-path hints

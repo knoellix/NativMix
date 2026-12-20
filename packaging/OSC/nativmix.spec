@@ -1,5 +1,5 @@
 Name:           nativmix
-Version:        1.1.3
+Version:        1.1.4
 Release:        0
 Summary:        Hardware-based PipeWire volume & MIDI mixer for Wayland/X11
 License:        GPL-3.0-or-later
@@ -145,6 +145,10 @@ fi
 %doc README.md
 
 %changelog
+* Sun Dec 20 2026 Christian Möllmann <moellix@knoellix.net> - 1.1.4-1
+- Feat: MIDI Actions media transport and named user commands with 500 ms cooldown
+- Feat: Mute/media/command Learn accepts Note On as well as CC 127
+- Fix: TeamSpeak vs Microsoft Teams; Flatpak stream names when host PIDs collide
 * Wed Oct 14 2026 Christian Möllmann <moellix@knoellix.net> - 1.1.3-1
 - Fix: Discord/Electron streams labeled WEBRTC VoiceEngine or Chromium resolve via config-path hints
 - Refactor: unify proc_resolver path fragments; generic PA name match ignores whitespace

@@ -19,7 +19,7 @@ flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo
 ```
 
 Note: the in-repo manifest currently uses `type: dir` for local builds. For
-Flathub you typically switch the app module to a git source at tag `v1.1.3`
+Flathub you typically switch the app module to a git source at tag `v1.1.4`
 (or the release you submit). Keep the **manifest hand-written** (AI policy).
 
 ---
@@ -42,7 +42,7 @@ Flathub you typically switch the app module to a git source at tag `v1.1.3`
 | Icon name | `net.knoellix.NativMix` |
 | Categories (desktop) | `AudioVideo;Audio;Mixer;` |
 | Keywords | `audio;mixer;volume;pipewire;pulseaudio;arduino;` |
-| Current release | `1.1.3` (tag `v1.1.3`, date `2026-10-13`) |
+| Current release | `1.1.4` (tag `v1.1.4`, date `2026-12-20`) |
 
 Verification later: domain `knoellix.net` (or GitHub `io.github…` would be a
 different ID — keep `net.knoellix.NativMix` if you verify via that domain).
@@ -115,10 +115,10 @@ Suggested set (4 is enough for Flathub):
 
 Current README shots (replace or keep as interim):
 
-- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.3/assets/mixer.jpg
-- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.3/assets/Breeze.jpg
-- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.3/assets/Iridescent_Lightly_3.jpg
-- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.3/assets/nothing.jpg
+- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.4/assets/mixer.jpg
+- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.4/assets/Breeze.jpg
+- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.4/assets/Iridescent_Lightly_3.jpg
+- https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.4/assets/nothing.jpg
 
 AppStream sketch (update URLs after upload):
 
@@ -126,7 +126,7 @@ AppStream sketch (update URLs after upload):
 <screenshots>
   <screenshot type="default">
     <caption>Main mixer</caption>
-    <image>https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.3/assets/YOUR-NEW-SHOT.jpg</image>
+    <image>https://raw.githubusercontent.com/knoelliX/NativMix/v1.1.4/assets/YOUR-NEW-SHOT.jpg</image>
   </screenshot>
   <!-- more -->
 </screenshots>
@@ -142,6 +142,12 @@ likes a solid hicolor set (256+).
 
 ```xml
 <releases>
+  <release version="1.1.4" date="2026-12-20">
+    <description>
+      <p>MIDI Actions for media transport and named user commands; Note On Learn for mute and buttons; TeamSpeak and Flatpak stream-name fixes.</p>
+    </description>
+    <url>https://github.com/knoelliX/NativMix/releases/tag/v1.1.4</url>
+  </release>
   <release version="1.1.3" date="2026-10-13">
     <description>
       <p>Discord/Electron WEBRTC VoiceEngine and Chromium streams resolve via config-path hints; clearer app-name resolver.</p>
