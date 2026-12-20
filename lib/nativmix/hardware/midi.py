@@ -16,6 +16,7 @@ import mido
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
 from nativmix.hardware.midi_throttle import CcVolumeThrottler
+from nativmix.utils.midi_binding import KIND_CC, KIND_NOTE, MidiKey, normalize_kind
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,13 @@ def _inbound_fader_suppressed(takeover_volume: float | None, cc_value: int) -> b
     if takeover_volume is None:
         return False
     return abs(cc_value / 127.0 - takeover_volume) <= _FADER_FEEDBACK_TOLERANCE
+
+
+def _normalize_binding_key(key: tuple[int, int] | MidiKey) -> MidiKey:
+    """Accept legacy ``(channel, cc)`` pairs as Control Change keys."""
+    if len(key) == 2:
+        return (int(key[0]), KIND_CC, int(key[1]))
+    return (int(key[0]), normalize_kind(str(key[1])), int(key[2]))
 
 
 def _match_midi_port(names: list[str], device_key: str) -> str | None:
@@ -115,6 +123,7 @@ class MidiThread(QThread):
 
     midi_volumes_changed = pyqtSignal(list)  # list[tuple[int, float]]
     midi_cc_received = pyqtSignal(int, int, int)  # midi_channel, cc, value
+    midi_note_received = pyqtSignal(int, int, int)  # midi_channel, note, velocity
     midi_mute_toggled = pyqtSignal(int)  # channel_index
     connection_changed = pyqtSignal(bool)
     # Status signal: (status_type, display_message)
@@ -134,8 +143,8 @@ class MidiThread(QThread):
         self._error_count: int = 0
         # (midi_channel, cc) -> NativMix channel_index
         self._cc_map: dict[tuple[int, int], int] = {}
-        self._mute_cc_map: dict[tuple[int, int], int] = {}
-        self._media_cc_keys: set[tuple[int, int]] = set()
+        self._mute_cc_map: dict[MidiKey, int] = {}
+        self._media_cc_keys: set[MidiKey] = set()
         self._media_learn_active: bool = False
         self._map_lock = threading.RLock()
         self._last_values: dict[tuple[int, int], int] = {}
@@ -155,7 +164,7 @@ class MidiThread(QThread):
         self._pending_sync: list[tuple[int, float]] | None = None
         self._pending_mute_feedback: list[tuple[int, bool]] | None = None
         # Ignore mute-toggle echoes shortly after we send mute/LED feedback.
-        self._mute_outbound_suppress_until: dict[tuple[int, int], float] = {}
+        self._mute_outbound_suppress_until: dict[MidiKey, float] = {}
         self.fader_sync_requested.connect(self._queue_fader_sync)
         self.mute_feedback_requested.connect(self._queue_mute_feedback)
 
@@ -220,21 +229,26 @@ class MidiThread(QThread):
             self._cc_map = dict(mappings)
         logger.debug("MIDI CC mappings updated: %s", mappings)
 
-    def update_mute_mappings(self, mappings: dict[tuple[int, int], int]) -> None:
+    def update_mute_mappings(self, mappings: dict[tuple[int, int] | MidiKey, int]) -> None:
         """
-        Update mute-CC mappings.
+        Update mute mappings.
         Args:
-            mappings: (midi_channel, cc) -> NativMix channel index.
+            mappings: (midi_channel, cc) or (midi_channel, kind, number)
+                -> NativMix channel index. Two-tuples are treated as CC.
         """
+        normalized: dict[MidiKey, int] = {}
+        for key, channel_index in mappings.items():
+            normalized[_normalize_binding_key(key)] = int(channel_index)
         with self._map_lock:
-            self._mute_cc_map = dict(mappings)
-        logger.debug("MIDI Mute CC mappings updated: %s", mappings)
+            self._mute_cc_map = normalized
+        logger.debug("MIDI Mute mappings updated: %s", normalized)
 
-    def update_media_bindings(self, keys: set[tuple[int, int]]) -> None:
-        """Remember media ``(midi_channel, cc)`` pairs so they skip fader/mute/profile."""
+    def update_media_bindings(self, keys: set[tuple[int, int] | MidiKey]) -> None:
+        """Remember media keys so they skip fader/mute/profile side effects."""
+        normalized = {_normalize_binding_key(key) for key in keys}
         with self._map_lock:
-            self._media_cc_keys = set(keys)
-        logger.debug("MIDI media bindings updated: %s", keys)
+            self._media_cc_keys = normalized
+        logger.debug("MIDI media bindings updated: %s", normalized)
 
     def set_media_learn_active(self, active: bool) -> None:
         """Skip fader/mute/profile side effects for every CC while media Learn waits."""
@@ -466,9 +480,7 @@ class MidiThread(QThread):
                                 break
                             drained += 1
                             msg, _ = msg_data
-                            if len(msg) >= 3 and (msg[0] & 0xF0) == 0xB0:
-                                midi_ch = int(msg[0] & 0x0F)
-                                self._handle_cc(midi_ch, msg[1], msg[2])
+                            self._handle_raw_midi(msg)
 
                         if drained == 0:
                             time.sleep(0.01)
@@ -544,6 +556,8 @@ class MidiThread(QThread):
                 drained += 1
                 if msg.type == "control_change":
                     self._handle_cc(int(msg.channel), msg.control, msg.value)
+                elif msg.type == "note_on":
+                    self._handle_note(int(msg.channel), msg.note, msg.velocity)
             if drained == 0:
                 time.sleep(0.01)
             elif drained >= _MIDI_DRAIN_BATCH:
@@ -579,13 +593,15 @@ class MidiThread(QThread):
             return
 
         with self._map_lock:
-            ch_to_mute: dict[int, tuple[int, int]] = {ch_idx: key for key, ch_idx in self._mute_cc_map.items()}
+            ch_to_mute: dict[int, MidiKey] = {ch_idx: key for key, ch_idx in self._mute_cc_map.items()}
         now = time.monotonic()
         for ch_idx, muted in pending:
             binding = ch_to_mute.get(ch_idx)
             if binding is None:
                 continue
-            midi_ch, cc = binding
+            midi_ch, kind, cc = binding
+            if kind != KIND_CC:
+                continue
             value = 127 if muted else 0
             self._send_raw_cc(outport, midi_ch, cc, value)
             with self._feedback_lock:
@@ -658,10 +674,37 @@ class MidiThread(QThread):
         except (OSError, RuntimeError) as exc:
             logger.warning("MIDI fader feedback send failed (cc=%d): %s", cc, exc)
 
+    def _handle_raw_midi(self, msg: list[int] | tuple[int, ...]) -> None:
+        """Dispatch one raw MIDI message from the virtual port."""
+        if len(msg) < 3:
+            return
+        status = int(msg[0]) & 0xF0
+        midi_ch = int(msg[0]) & 0x0F
+        if status == 0xB0:
+            self._handle_cc(midi_ch, int(msg[1]), int(msg[2]))
+        elif status == 0x90:
+            self._handle_note(midi_ch, int(msg[1]), int(msg[2]))
+
+    def _handle_note(self, midi_ch: int, note: int, velocity: int) -> None:
+        """Treat Note On with velocity > 0 as a button press."""
+        midi_ch = max(0, min(15, int(midi_ch)))
+        note = int(note)
+        velocity = int(velocity)
+        if velocity <= 0:
+            return
+        self.midi_note_received.emit(midi_ch, note, velocity)
+        key: MidiKey = (midi_ch, KIND_NOTE, note)
+        with self._map_lock:
+            skip_mixer = self._media_learn_active or key in self._media_cc_keys
+            mute_ch = None if skip_mixer else self._mute_cc_map.get(key)
+        if mute_ch is not None:
+            self.midi_mute_toggled.emit(mute_ch)
+
     def _handle_cc(self, midi_ch: int, cc: int, val: int) -> None:
         """Process a single MIDI Control Change message on *midi_ch* (0-15)."""
         midi_ch = max(0, min(15, int(midi_ch)))
         key = (midi_ch, cc)
+        mute_key: MidiKey = (midi_ch, KIND_CC, cc)
         self._last_values[key] = val
 
         # 1. Always emit for Learn handshake
@@ -671,7 +714,7 @@ class MidiThread(QThread):
         # GUI side. Skip fader, mute, and profile side effects so a candidate
         # or matched media CC cannot move those controls.
         with self._map_lock:
-            skip_mixer = self._media_learn_active or key in self._media_cc_keys
+            skip_mixer = self._media_learn_active or mute_key in self._media_cc_keys
         if skip_mixer:
             return
 
@@ -695,10 +738,10 @@ class MidiThread(QThread):
         # 3. Mute toggle (value == 127 only). Suppress echoes of our own outbound.
         if val == 127:
             with self._map_lock:
-                mute_ch = self._mute_cc_map.get(key)
+                mute_ch = self._mute_cc_map.get(mute_key)
             if mute_ch is not None:
                 with self._feedback_lock:
-                    until = self._mute_outbound_suppress_until.get(key, 0.0)
+                    until = self._mute_outbound_suppress_until.get(mute_key, 0.0)
                 if time.monotonic() >= until:
                     self.midi_mute_toggled.emit(mute_ch)
 

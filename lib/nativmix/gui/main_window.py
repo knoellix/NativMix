@@ -93,10 +93,18 @@ _STRIP_DROP_ANIM_MS = 220
 _STRIP_LIVE_ANIM_MS = 140
 
 
-def _format_midi_binding_label(prefix: str, midi_ch: int, cc: int | None, empty: str) -> str:
+def _format_midi_binding_label(
+    prefix: str,
+    midi_ch: int,
+    cc: int | None,
+    empty: str,
+    kind: str = "cc",
+) -> str:
     """Human-readable binding for narrow strips: MIDI ch as 1–16, short CC form."""
     if cc is None:
         return empty
+    if kind == "note":
+        return f"{prefix}M{midi_ch + 1}/N{cc}"
     return f"{prefix}M{midi_ch + 1}/{cc}"
 
 
@@ -604,7 +612,7 @@ class ChannelWidget(QFrame):
             _style_midi_edit_button(self._mute_learn_btn)
             self._mute_learn_btn.setCheckable(True)
             self._mute_learn_btn.setToolTip(
-                "Learn mute CC (captures MIDI channel + CC).\nUse the ▼ menu to change MIDI channel (1–16) manually."
+                "Learn mute button (CC 127 or Note On).\nUse the ▼ menu to change MIDI channel (1–16) manually."
             )
             self._mute_learn_btn.clicked.connect(self._on_mute_learn_clicked)
             self._mute_midi_menu = QMenu(self._mute_learn_btn)
@@ -690,7 +698,10 @@ class ChannelWidget(QFrame):
     def _refresh_mute_learn_label(self) -> None:
         cc = self._config.get_midi_mute_cc(self._ch)
         midi_ch = self._config.get_midi_mute_channel(self._ch)
-        self._mute_learn_btn.setText(_midi_edit_btn_text(_format_midi_binding_label("", midi_ch, cc, "Mute")))
+        kind = self._config.get_midi_mute_kind(self._ch)
+        self._mute_learn_btn.setText(
+            _midi_edit_btn_text(_format_midi_binding_label("", midi_ch, cc, "Mute", kind=kind))
+        )
 
     def update_midi_cc(self, cc_number: int, midi_channel: int = 0, slot: int = 0) -> None:
         """Update the Learn button after a successful volume learn."""
@@ -720,17 +731,18 @@ class ChannelWidget(QFrame):
             self._refresh_mute_learn_label()
             self._mute_learn_btn.setPalette(QApplication.palette())
 
-    def update_midi_mute_cc(self, cc_number: int, midi_channel: int = 0) -> None:
-        """Update the mute-CC button text after a successful learn."""
+    def update_midi_mute_cc(self, cc_number: int, midi_channel: int = 0, kind: str = "cc") -> None:
+        """Update the mute button text after a successful learn."""
         self._mute_learn_btn.setChecked(False)
         self._mute_learn_btn.setText(
-            _midi_edit_btn_text(_format_midi_binding_label("", midi_channel, cc_number, "Mute"))
+            _midi_edit_btn_text(_format_midi_binding_label("", midi_channel, cc_number, "Mute", kind=kind))
         )
         self._mute_learn_btn.setPalette(QApplication.palette())
         logger.debug(
-            "Channel %d MIDI mute binding updated to M%d/CC%d",
+            "Channel %d MIDI mute binding updated to M%d/%s%d",
             self._ch,
             midi_channel + 1,
+            "N" if kind == "note" else "CC",
             cc_number,
         )
 
@@ -2304,14 +2316,48 @@ class MainWindow(QMainWindow):
                 )
                 break
             if widget.is_waiting_for_mute_learn() and value == 127:
-                self._config.set_midi_mute_cc(widget.channel_index, control_number, midi_channel=midi_channel)
-                widget.update_midi_mute_cc(control_number, midi_channel=midi_channel)
+                self._config.set_midi_mute_cc(
+                    widget.channel_index,
+                    control_number,
+                    midi_channel=midi_channel,
+                    kind="cc",
+                )
+                widget.update_midi_mute_cc(control_number, midi_channel=midi_channel, kind="cc")
                 logger.debug(
                     "Mute-CC Learn: M%d/CC%d → channel %d",
                     midi_channel + 1,
                     control_number,
                     widget.channel_index,
                 )
+                self.persist_active_profile_channels()
+                break
+
+    @pyqtSlot(int, int, int)
+    @_slot_guard
+    def on_midi_note_received(self, midi_channel: int, note: int, velocity: int) -> None:
+        """Capture Note On for mute Learn. Volume Learn stays CC-only."""
+        if velocity <= 0:
+            return
+        if self.media_cc_blocks_other_handlers(midi_channel, note, kind="note"):
+            return
+        for widget in self._channels:
+            if not widget.isVisible():
+                continue
+            if widget.is_waiting_for_mute_learn():
+                self._config.set_midi_mute_cc(
+                    widget.channel_index,
+                    note,
+                    midi_channel=midi_channel,
+                    kind="note",
+                )
+                widget.update_midi_mute_cc(note, midi_channel=midi_channel, kind="note")
+                logger.debug(
+                    "Mute-Note Learn: M%d/N%d → channel %d",
+                    midi_channel + 1,
+                    note,
+                    widget.channel_index,
+                )
+                self.persist_active_profile_channels()
                 break
 
     @pyqtSlot(list)
@@ -3004,9 +3050,9 @@ class MainWindow(QMainWindow):
         """Remember whether MIDI Actions Learn is waiting for a CC."""
         self._media_learn_active = bool(active)
 
-    def media_cc_blocks_other_handlers(self, midi_channel: int, cc: int) -> bool:
+    def media_cc_blocks_other_handlers(self, midi_channel: int, cc: int, kind: str = "cc") -> bool:
         """True when media Learn is active or this pair is a media binding."""
-        bindings: dict[str, tuple[int, int]] = {}
+        bindings: dict[str, tuple[int, str, int]] = {}
         for action in MEDIA_ACTIONS:
             pair = self._config.get_media_midi_binding(action)
             if pair is not None:
@@ -3016,6 +3062,7 @@ class MainWindow(QMainWindow):
             cc,
             bindings,
             self._media_learn_active,
+            kind=kind,
         )
 
     def apply_crossfader_position_external(self, position: float) -> None:

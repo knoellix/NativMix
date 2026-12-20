@@ -128,7 +128,7 @@ def test_media_binding_roundtrip(tmp_path) -> None:
     )
     assert cfg.get_media_midi_binding("play_pause") is None
     cfg.set_media_midi_binding("play_pause", 0, 42)
-    assert cfg.get_media_midi_binding("play_pause") == (0, 42)
+    assert cfg.get_media_midi_binding("play_pause") == (0, "cc", 42)
     cfg.set_media_midi_binding("play_pause", None, None)
     assert cfg.get_media_midi_binding("play_pause") is None
 
@@ -415,9 +415,9 @@ def test_occupied_includes_volume_mute_crossfader_and_profile_ccs() -> None:
         crossfader_binding=(20, 3),
         profile_ccs=[21, None, 22],
     )
-    assert (0, 7) in occupied
-    assert (1, 8) in occupied
-    assert (3, 20) in occupied
+    assert (0, "cc", 7) in occupied
+    assert (1, "cc", 8) in occupied
+    assert (3, "cc", 20) in occupied
     assert 21 in occupied
     assert 22 in occupied
     assert None not in occupied
@@ -439,7 +439,7 @@ def qapp():
 
 
 def test_media_actions_window_rows_learn_clear_and_binding_label(qapp) -> None:
-    from PyQt6.QtWidgets import QPushButton
+    from PyQt6.QtWidgets import QToolButton
 
     from nativmix.gui.media_actions_window import MediaActionsWindow
 
@@ -460,7 +460,7 @@ def test_media_actions_window_rows_learn_clear_and_binding_label(qapp) -> None:
     window.clear_button("stop").click()
     assert learned == ["next"]
     assert cleared == ["stop"]
-    assert isinstance(window.learn_button("play_pause"), QPushButton)
+    assert isinstance(window.learn_button("play_pause"), QToolButton)
     window.close()
 
 

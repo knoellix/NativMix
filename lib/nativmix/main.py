@@ -515,10 +515,12 @@ def main() -> None:
         collect_occupied_media_bindings,
         create_media_backend,
         dispatch_media_cc,
+        event_is_press,
         media_action_for_cc,
         media_binding_conflict,
         profile_learn_blocked_by_media,
     )
+    from nativmix.utils.midi_binding import KIND_CC, KIND_NOTE
     from nativmix.utils.profile_manager import ProfileManager
     from nativmix.utils.qt_utils import _slot_guard
     from nativmix.utils.sleep_watcher import SleepWatcher
@@ -653,8 +655,8 @@ def main() -> None:
     _last_media_player: str | None = None
     _media_cc_consumed: bool = False
 
-    def _current_media_bindings() -> dict[str, tuple[int, int]]:
-        bindings: dict[str, tuple[int, int]] = {}
+    def _current_media_bindings() -> dict[str, tuple[int, str, int]]:
+        bindings: dict[str, tuple[int, str, int]] = {}
         for action in MEDIA_ACTIONS:
             pair = config.get_media_midi_binding(action)
             if pair is not None:
@@ -667,7 +669,7 @@ def main() -> None:
             if pair is None:
                 media_window.set_binding(action, None, None)
             else:
-                media_window.set_binding(action, pair[0], pair[1])
+                media_window.set_binding(action, pair[0], pair[2], kind=pair[1])
         media_window.set_learning(_media_learn_action)
 
     def _push_media_bindings_to_midi() -> None:
@@ -727,20 +729,30 @@ def main() -> None:
     def _on_media_learn_cancel_requested() -> None:
         _cancel_media_learn()
 
-    def _on_midi_cc_for_media(midi_ch: int, cc: int, val: int) -> None:
+    @_slot_guard
+    def _on_media_channel_changed(action: str, midi_channel: int) -> None:
+        pair = config.get_media_midi_binding(action)
+        if pair is None:
+            return
+        config.set_media_midi_binding(action, midi_channel, pair[2], kind=pair[1])
+        _refresh_media_actions_window()
+        _push_media_bindings_to_midi()
+
+    def _on_midi_event_for_media(midi_ch: int, number: int, val: int, kind: str) -> None:
         nonlocal _last_media_player, _media_cc_consumed
         _media_cc_consumed = False
         try:
             if _media_learn_action is not None:
-                if val != 127:
+                if not event_is_press(kind, val):
                     return
                 action = _media_learn_action
                 conflict = media_binding_conflict(
                     action,
                     midi_ch,
-                    cc,
+                    number,
                     _current_media_bindings(),
                     _occupied_for_media_learn(),
+                    kind=kind,
                 )
                 _set_media_learn_action(None)
                 _media_cc_consumed = True
@@ -750,45 +762,59 @@ def main() -> None:
                         detail = "already occupied"
                     else:
                         detail = f"already bound to {conflict}"
+                    label = "Note" if kind == KIND_NOTE else "CC"
                     QMessageBox.warning(
                         parent,
                         "MIDI Actions",
-                        f"MIDI channel {midi_ch + 1} CC {cc} is {detail}.",
+                        f"MIDI channel {midi_ch + 1} {label} {number} is {detail}.",
                     )
                     return
-                config.set_media_midi_binding(action, midi_ch, cc)
+                config.set_media_midi_binding(action, midi_ch, number, kind=kind)
                 _refresh_media_actions_window()
                 _push_media_bindings_to_midi()
                 logger.info(
-                    "Media MIDI learned: action=%s midi_ch=%d cc=%d",
+                    "Media MIDI learned: action=%s midi_ch=%d kind=%s number=%d",
                     action,
                     midi_ch,
-                    cc,
+                    kind,
+                    number,
                 )
                 return
             bindings = _current_media_bindings()
-            if media_action_for_cc(midi_ch, cc, val, bindings) is not None:
+            if media_action_for_cc(midi_ch, number, val, bindings, kind=kind) is not None:
                 _media_cc_consumed = True
             service = dispatch_media_cc(
                 midi_ch,
-                cc,
+                number,
                 val,
                 bindings,
                 media_backend,
                 _last_media_player,
+                kind=kind,
             )
             if service is not None:
                 _last_media_player = service
         except Exception:
-            logger.exception("_on_midi_cc_for_media: unhandled exception")
+            logger.exception("_on_midi_event_for_media: unhandled exception")
+
+    def _on_midi_cc_for_media(midi_ch: int, cc: int, val: int) -> None:
+        _on_midi_event_for_media(midi_ch, cc, val, KIND_CC)
+
+    def _on_midi_note_for_media(midi_ch: int, note: int, velocity: int) -> None:
+        _on_midi_event_for_media(midi_ch, note, velocity, KIND_NOTE)
 
     class _MediaCcBridge(QObject):
-        """Queue media CC handling onto the GUI thread."""
+        """Queue media CC/note handling onto the GUI thread."""
 
         @pyqtSlot(int, int, int)
         @_slot_guard
         def on_cc(self, midi_ch: int, cc: int, val: int) -> None:
             _on_midi_cc_for_media(midi_ch, cc, val)
+
+        @pyqtSlot(int, int, int)
+        @_slot_guard
+        def on_note(self, midi_ch: int, note: int, velocity: int) -> None:
+            _on_midi_note_for_media(midi_ch, note, velocity)
 
         @pyqtSlot(bool)
         @_slot_guard
@@ -801,14 +827,17 @@ def main() -> None:
     media_window.learn_requested.connect(_on_media_learn_requested)
     media_window.clear_requested.connect(_on_media_clear_requested)
     media_window.learn_cancel_requested.connect(_on_media_learn_cancel_requested)
+    media_window.channel_changed.connect(_on_media_channel_changed)
     # Connect media first so Learn/dispatch run before volume/profile handlers.
     midi.midi_cc_received.connect(_media_cc_bridge.on_cc)
+    midi.midi_note_received.connect(_media_cc_bridge.on_note)
     midi.connection_changed.connect(_media_cc_bridge.on_connection_changed)
     _push_media_bindings_to_midi()
     _refresh_media_actions_window()
 
     # MIDI CC Received → Learn handshake
     midi.midi_cc_received.connect(window.on_midi_cc_received)
+    midi.midi_note_received.connect(window.on_midi_note_received)
 
     # MIDI CC bound to the crossfader -> position (gated while the bar is learning)
     # Connected directly to a MainWindow @pyqtSlot so Qt's AutoConnection

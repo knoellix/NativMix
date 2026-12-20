@@ -374,8 +374,10 @@ class ConfigManager(QObject):
         self._data.setdefault("settings", {})["profile_midi_prev_cc"] = cc
         self.settings_changed.emit()
 
-    def get_media_midi_binding(self, action: str) -> tuple[int, int] | None:
-        """Return ``(midi_channel, cc)`` for a global media action, or None."""
+    def get_media_midi_binding(self, action: str) -> tuple[int, str, int] | None:
+        """Return ``(midi_channel, kind, number)`` for a media action, or None."""
+        from nativmix.utils.midi_binding import KIND_CC, KIND_NOTE, normalize_kind
+
         raw = self._data.get("settings", {}).get("media_midi_bindings", {})
         if not isinstance(raw, dict):
             return None
@@ -384,23 +386,33 @@ class ConfigManager(QObject):
             return None
         try:
             midi_channel = int(entry["midi_channel"])
-            cc = int(entry["cc"])
+            kind = normalize_kind(entry.get("kind"))
+            raw_number = entry.get("number", entry.get("note", entry.get("cc")))
+            if raw_number is None:
+                raise KeyError("number")
+            number = int(raw_number)
+            if kind != KIND_NOTE:
+                kind = KIND_CC
         except (KeyError, TypeError, ValueError):
             logger.debug("Ignoring malformed media MIDI binding for %s: %s", action, entry)
             return None
-        return midi_channel, cc
+        return midi_channel, kind, number
 
     def set_media_midi_binding(
         self,
         action: str,
         midi_channel: int | None,
         cc: int | None,
+        kind: str | None = None,
     ) -> None:
         """Store or clear a global media MIDI binding.
 
         Writes only ``settings.media_midi_bindings``. Passing None for either
-        *midi_channel* or *cc* omits the action key.
+        *midi_channel* or *cc* omits the action key. *cc* is the CC or note
+        number; *kind* defaults to CC so existing callers stay valid.
         """
+        from nativmix.utils.midi_binding import KIND_NOTE, normalize_kind
+
         if action not in MEDIA_MIDI_ACTIONS:
             logger.debug("Ignoring unknown media MIDI action: %s", action)
             return
@@ -413,10 +425,18 @@ class ConfigManager(QObject):
         if midi_channel is None or cc is None:
             bindings.pop(action, None)
         else:
-            bindings[action] = {
-                "midi_channel": int(midi_channel),
-                "cc": int(cc),
-            }
+            resolved = normalize_kind(kind)
+            if resolved == KIND_NOTE:
+                bindings[action] = {
+                    "midi_channel": int(midi_channel),
+                    "kind": KIND_NOTE,
+                    "number": int(cc),
+                }
+            else:
+                bindings[action] = {
+                    "midi_channel": int(midi_channel),
+                    "cc": int(cc),
+                }
         settings["media_midi_bindings"] = bindings
         self.save()
         self.settings_changed.emit()
@@ -1340,9 +1360,15 @@ class ConfigManager(QObject):
         return targets
 
     def get_midi_mute_cc(self, channel: int) -> int | None:
-        """Return the assigned MIDI CC number for mute-toggle on *channel*."""
+        """Return the assigned mute CC or note number on *channel*."""
         val = self._channel(channel).get("midi_mute_cc")
         return int(val) if val is not None else None
+
+    def get_midi_mute_kind(self, channel: int) -> str:
+        """Return ``cc`` or ``note`` for the mute binding; default ``cc``."""
+        from nativmix.utils.midi_binding import normalize_kind
+
+        return normalize_kind(self._channel(channel).get("midi_mute_kind"))
 
     def get_midi_mute_channel(self, channel: int) -> int:
         """Return MIDI channel (0-15) for the mute CC binding; default 0."""
@@ -1358,10 +1384,19 @@ class ConfigManager(QObject):
         channel: int,
         cc: int | None,
         midi_channel: int | None = None,
+        kind: str | None = None,
     ) -> None:
-        """Assign a mute-toggle MIDI CC (and optional MIDI channel 0-15)."""
+        """Assign a mute-toggle MIDI CC or note (and optional MIDI channel 0-15)."""
+        from nativmix.utils.midi_binding import KIND_CC, normalize_kind
+
         ch = self._channel(channel)
         ch["midi_mute_cc"] = cc
+        if cc is None:
+            ch["midi_mute_kind"] = KIND_CC
+        elif kind is not None:
+            ch["midi_mute_kind"] = normalize_kind(kind)
+        elif "midi_mute_kind" not in ch:
+            ch["midi_mute_kind"] = KIND_CC
         if midi_channel is not None:
             ch["midi_mute_channel"] = max(0, min(15, int(midi_channel)))
         elif cc is None:
@@ -1375,15 +1410,17 @@ class ConfigManager(QObject):
         self.save()
         self.settings_changed.emit()
 
-    def get_all_midi_mute_mappings(self) -> dict[tuple[int, int], int]:
-        """Return (midi_channel, cc) -> channel index for mute-CC assignments.
+    def get_all_midi_mute_mappings(self) -> dict[tuple[int, str, int], int]:
+        """Return (midi_channel, kind, number) -> channel index for mute assignments.
 
         Intentionally does not filter by is_midi: if a channel's is_midi flag
         is temporarily wrong (e.g. after hw channel-count oscillation), the
         binding must still survive.  Only MIDI widgets can set midi_mute_cc,
         so non-MIDI channels will never have a value here in practice.
         """
-        mappings: dict[tuple[int, int], int] = {}
+        from nativmix.utils.midi_binding import normalize_kind
+
+        mappings: dict[tuple[int, str, int], int] = {}
         for ch in self._data.get("channels", []):
             cc = ch.get("midi_mute_cc")
             if cc is not None:
@@ -1392,7 +1429,8 @@ class ConfigManager(QObject):
                 except (TypeError, ValueError):
                     midi_ch = 0
                 midi_ch = max(0, min(15, midi_ch))
-                mappings[(midi_ch, int(cc))] = int(ch["index"])
+                kind = normalize_kind(ch.get("midi_mute_kind"))
+                mappings[(midi_ch, kind, int(cc))] = int(ch["index"])
         return mappings
 
     def get_mute_hotkey(self, channel: int) -> str | None:

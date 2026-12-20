@@ -8,6 +8,8 @@ import sys
 from dataclasses import dataclass
 from typing import Protocol, cast
 
+from nativmix.utils.midi_binding import KIND_CC, KIND_NOTE, MidiKey, normalize_kind
+
 logger = logging.getLogger(__name__)
 
 ACTION_PLAY_PAUSE = "play_pause"
@@ -15,6 +17,22 @@ ACTION_NEXT = "next"
 ACTION_PREVIOUS = "previous"
 ACTION_STOP = "stop"
 MEDIA_ACTIONS = (ACTION_PLAY_PAUSE, ACTION_NEXT, ACTION_PREVIOUS, ACTION_STOP)
+
+MediaBinding = tuple[int, int] | tuple[int, str, int]
+
+
+def binding_key(binding: MediaBinding | tuple[int, ...] | tuple[int, str, int]) -> MidiKey:
+    """Normalize a CC pair or ``(channel, kind, number)`` triple."""
+    if len(binding) == 2:
+        return (int(binding[0]), KIND_CC, int(binding[1]))
+    return (int(binding[0]), normalize_kind(str(binding[1])), int(binding[2]))
+
+
+def event_is_press(kind: str, value: int) -> bool:
+    """CC buttons fire at 127; Note On fires when velocity is above 0."""
+    if normalize_kind(kind) == KIND_NOTE:
+        return int(value) > 0
+    return int(value) == 127
 
 
 @dataclass(frozen=True)
@@ -44,14 +62,16 @@ def media_action_for_cc(
     midi_channel: int,
     cc: int,
     value: int,
-    media_bindings: dict[str, tuple[int, int]],
+    media_bindings: dict[str, MediaBinding],
+    kind: str = KIND_CC,
 ) -> str | None:
     """Return the media action for a press, or None on release or mismatch."""
-    if value != 127:
+    kind = normalize_kind(kind)
+    if not event_is_press(kind, value):
         return None
-    pair = (midi_channel, cc)
+    pair = (int(midi_channel), kind, int(cc))
     for action, binding in media_bindings.items():
-        if binding == pair:
+        if binding_key(binding) == pair:
             return action
     return None
 
@@ -60,39 +80,53 @@ def media_binding_conflict(
     action: str,
     midi_channel: int,
     cc: int,
-    media_bindings: dict[str, tuple[int, int]],
-    occupied: set[tuple[int, int] | int],
+    media_bindings: dict[str, MediaBinding],
+    occupied: set[tuple[int, int] | MidiKey | int],
+    kind: str = KIND_CC,
 ) -> str | None:
     """Return a conflicting media action, ``occupied``, or None.
 
-    Volume, mute, and crossfader occupy exact ``(midi_channel, cc)`` pairs.
-    Profile-switch CCs are stored as ints and match any MIDI channel.
+    Volume, mute, and crossfader occupy exact keys. Profile-switch CCs are
+    stored as ints and match any MIDI channel, CC only.
     """
-    pair = (midi_channel, cc)
+    kind = normalize_kind(kind)
+    pair = (int(midi_channel), kind, int(cc))
     for other_action, binding in media_bindings.items():
         if other_action == action:
             continue
-        if binding == pair:
+        if binding_key(binding) == pair:
             return other_action
-    if pair in occupied or cc in occupied:
+    occupied_keys = {_occupied_key(item) for item in occupied}
+    if pair in occupied_keys:
+        return "occupied"
+    if kind == KIND_CC and (int(cc) in occupied or (int(midi_channel), int(cc)) in occupied):
         return "occupied"
     return None
+
+
+def _occupied_key(item: tuple[int, int] | MidiKey | int) -> tuple[int, int] | MidiKey | int:
+    if isinstance(item, int):
+        return item
+    if len(item) == 2:
+        return (int(item[0]), KIND_CC, int(item[1]))
+    return (int(item[0]), normalize_kind(str(item[1])), int(item[2]))
 
 
 def dispatch_media_cc(
     midi_channel: int,
     cc: int,
     value: int,
-    media_bindings: dict[str, tuple[int, int]],
+    media_bindings: dict[str, MediaBinding],
     backend: MediaBackend,
     previous: str | None,
+    kind: str = KIND_CC,
 ) -> str | None:
     """Send the matched media action to the selected player.
 
     Returns the player service on success so the caller can remember it.
     Release, mismatch, a missing player, or a failed send returns None.
     """
-    action = media_action_for_cc(midi_channel, cc, value, media_bindings)
+    action = media_action_for_cc(midi_channel, cc, value, media_bindings, kind=kind)
     if action is None:
         return None
     player = select_player(backend.list_players(), previous)
@@ -107,21 +141,23 @@ def dispatch_media_cc(
 
 def collect_occupied_media_bindings(
     volume_mappings: dict[tuple[int, int], int] | set[tuple[int, int]],
-    mute_mappings: dict[tuple[int, int], int] | set[tuple[int, int]],
+    mute_mappings: dict[tuple[int, int] | MidiKey, int] | set[tuple[int, int] | MidiKey],
     crossfader_binding: tuple[int | None, int],
     profile_ccs: list[int | None] | tuple[int | None, ...],
-) -> set[tuple[int, int] | int]:
+) -> set[MidiKey | int]:
     """Build the occupied set used by media Learn conflict checks.
 
-    Volume, mute, and crossfader occupy exact ``(midi_channel, cc)`` pairs.
+    Volume and crossfader occupy CC keys. Mute keys include message kind.
     Profile-switch CCs are ints and match any MIDI channel.
     """
-    occupied: set[tuple[int, int] | int] = set()
-    occupied.update(volume_mappings)
-    occupied.update(mute_mappings)
+    occupied: set[MidiKey | int] = set()
+    for midi_channel, cc in volume_mappings:
+        occupied.add((int(midi_channel), KIND_CC, int(cc)))
+    for key in mute_mappings:
+        occupied.add(binding_key(key))
     crossfader_cc, crossfader_channel = crossfader_binding
     if crossfader_cc is not None:
-        occupied.add((int(crossfader_channel), int(crossfader_cc)))
+        occupied.add((int(crossfader_channel), KIND_CC, int(crossfader_cc)))
     for profile_cc in profile_ccs:
         if profile_cc is not None:
             occupied.add(int(profile_cc))
@@ -131,20 +167,21 @@ def collect_occupied_media_bindings(
 def media_cc_blocks_other_handlers(
     midi_channel: int,
     cc: int,
-    media_bindings: dict[str, tuple[int, int]],
+    media_bindings: dict[str, MediaBinding],
     learn_active: bool,
+    kind: str = KIND_CC,
 ) -> bool:
     """True when media Learn is waiting or this pair is a media binding."""
     if learn_active:
         return True
-    pair = (midi_channel, cc)
-    return any(binding == pair for binding in media_bindings.values())
+    pair = (int(midi_channel), normalize_kind(kind), int(cc))
+    return any(binding_key(binding) == pair for binding in media_bindings.values())
 
 
 def profile_learn_blocked_by_media(
     midi_channel: int,
     cc: int,
-    media_bindings: dict[str, tuple[int, int]],
+    media_bindings: dict[str, MediaBinding],
     learn_active: bool,
     consumed: bool,
 ) -> bool:
