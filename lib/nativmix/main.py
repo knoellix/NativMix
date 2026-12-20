@@ -20,6 +20,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 
 import setproctitle
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, pyqtSignal, pyqtSlot
@@ -504,6 +505,7 @@ def main() -> None:
     else:
         raise RuntimeError(f"Unsupported platform: {os_name}")
 
+    from nativmix.gui.command_edit_dialog import CommandEditDialog
     from nativmix.gui.main_window import MainWindow
     from nativmix.gui.media_actions_window import MediaActionsWindow
     from nativmix.gui.tray_icon import TrayIcon
@@ -521,6 +523,12 @@ def main() -> None:
         profile_learn_blocked_by_media,
     )
     from nativmix.utils.midi_binding import KIND_CC, KIND_NOTE
+    from nativmix.utils.midi_commands import (
+        CommandCooldown,
+        command_binding_conflict,
+        command_for_event,
+        launch_user_command,
+    )
     from nativmix.utils.profile_manager import ProfileManager
     from nativmix.utils.qt_utils import _slot_guard
     from nativmix.utils.sleep_watcher import SleepWatcher
@@ -648,12 +656,14 @@ def main() -> None:
     # plain callable would run on the worker and touch widgets off-thread).
     midi.midi_volumes_changed.connect(window.on_midi_volumes_changed)
 
-    # ── Global media MIDI Actions ───────────────────────────────────────
+    # ── Global media MIDI Actions and user commands ─────────────────────
     media_backend = create_media_backend()
     media_window = MediaActionsWindow(window)
     _media_learn_action: str | None = None
+    _command_learn_id: str | None = None
     _last_media_player: str | None = None
     _media_cc_consumed: bool = False
+    _command_cooldown = CommandCooldown()
 
     def _current_media_bindings() -> dict[str, tuple[int, str, int]]:
         bindings: dict[str, tuple[int, str, int]] = {}
@@ -663,6 +673,43 @@ def main() -> None:
                 bindings[action] = pair
         return bindings
 
+    def _command_binding_key(entry: dict[str, object]) -> tuple[int, str, int] | None:
+        midi_ch = entry.get("midi_channel")
+        number = entry.get("number")
+        kind = entry.get("kind")
+        if midi_ch is None or number is None or kind is None:
+            return None
+        if isinstance(midi_ch, bool) or not isinstance(midi_ch, int | str):
+            logger.debug("Ignoring malformed command binding: %s", entry)
+            return None
+        if isinstance(number, bool) or not isinstance(number, int | str):
+            logger.debug("Ignoring malformed command binding: %s", entry)
+            return None
+        try:
+            return (int(midi_ch), str(kind), int(number))
+        except (TypeError, ValueError):
+            logger.debug("Ignoring malformed command binding: %s", entry)
+            return None
+
+    def _current_command_binding_keys() -> set[tuple[int, str, int]]:
+        keys: set[tuple[int, str, int]] = set()
+        for entry in config.get_midi_user_commands():
+            key = _command_binding_key(entry)
+            if key is not None:
+                keys.add(key)
+        return keys
+
+    def _command_by_id(command_id: str) -> dict[str, object] | None:
+        for entry in config.get_midi_user_commands():
+            if entry.get("id") == command_id:
+                return entry
+        return None
+
+    def _learning_ui_target() -> str | None:
+        if _media_learn_action is not None:
+            return _media_learn_action
+        return _command_learn_id
+
     def _refresh_media_actions_window() -> None:
         for action in MEDIA_ACTIONS:
             pair = config.get_media_midi_binding(action)
@@ -670,12 +717,16 @@ def main() -> None:
                 media_window.set_binding(action, None, None)
             else:
                 media_window.set_binding(action, pair[0], pair[2], kind=pair[1])
-        media_window.set_learning(_media_learn_action)
+        media_window.set_commands(config.get_midi_user_commands())
+        media_window.set_learning(_learning_ui_target())
 
     def _push_media_bindings_to_midi() -> None:
         midi.update_media_bindings(set(_current_media_bindings().values()))
 
-    def _occupied_for_media_learn() -> set[tuple[int, int] | int]:
+    def _push_command_bindings_to_midi() -> None:
+        midi.update_command_bindings(set(_current_command_binding_keys()))
+
+    def _mixer_occupied_bindings() -> set[tuple[int, str, int] | int]:
         profile_ccs: list[int | None] = [
             config.profile_midi_next_cc,
             config.profile_midi_prev_cc,
@@ -688,20 +739,83 @@ def main() -> None:
             profile_ccs,
         )
 
+    def _occupied_for_media_learn() -> set[tuple[int, str, int] | int]:
+        occupied = _mixer_occupied_bindings()
+        occupied.update(_current_command_binding_keys())
+        return occupied
+
+    def _occupied_for_command_learn() -> set[tuple[int, str, int] | int]:
+        occupied = _mixer_occupied_bindings()
+        occupied.update(_current_media_bindings().values())
+        return occupied
+
+    def _clear_command_learn_flags() -> None:
+        nonlocal _command_learn_id
+        _command_learn_id = None
+        window.set_command_learn_active(False)
+        midi.set_command_learn_active(False)
+
+    def _clear_media_learn_flags() -> None:
+        nonlocal _media_learn_action
+        _media_learn_action = None
+        window.set_media_learn_active(False)
+        midi.set_media_learn_active(False)
+
     def _set_media_learn_action(action: str | None) -> None:
         nonlocal _media_learn_action
+        if action is not None:
+            _clear_command_learn_flags()
         _media_learn_action = action
         window.set_media_learn_active(action is not None)
         midi.set_media_learn_active(action is not None)
-        media_window.set_learning(action)
+        media_window.set_learning(_learning_ui_target())
+
+    def _set_command_learn(command_id: str | None) -> None:
+        nonlocal _command_learn_id
+        if command_id is not None:
+            _clear_media_learn_flags()
+        _command_learn_id = command_id
+        window.set_command_learn_active(command_id is not None)
+        midi.set_command_learn_active(command_id is not None)
+        media_window.set_learning(_learning_ui_target())
 
     def _cancel_media_learn() -> None:
         if _media_learn_action is None:
-            media_window.set_learning(None)
             midi.set_media_learn_active(False)
             window.set_media_learn_active(False)
-            return
-        _set_media_learn_action(None)
+        else:
+            _set_media_learn_action(None)
+        media_window.set_learning(_learning_ui_target())
+
+    def _cancel_command_learn() -> None:
+        if _command_learn_id is None:
+            midi.set_command_learn_active(False)
+            window.set_command_learn_active(False)
+        else:
+            _set_command_learn(None)
+        media_window.set_learning(_learning_ui_target())
+
+    def _cancel_actions_learn() -> None:
+        _cancel_media_learn()
+        _cancel_command_learn()
+
+    def _persist_user_commands(commands: list[dict[str, object]]) -> None:
+        config.set_midi_user_commands(commands)
+        _refresh_media_actions_window()
+        _push_command_bindings_to_midi()
+
+    def _warn_learn_conflict(midi_ch: int, number: int, kind: str, conflict: str) -> None:
+        parent = media_window if media_window.isVisible() else window
+        if conflict == "occupied":
+            detail = "already occupied"
+        else:
+            detail = f"already bound to {conflict}"
+        label = "Note" if kind == KIND_NOTE else "CC"
+        QMessageBox.warning(
+            parent,
+            "MIDI Actions",
+            f"MIDI channel {midi_ch + 1} {label} {number} is {detail}.",
+        )
 
     @_slot_guard
     def _on_media_actions_requested() -> None:
@@ -727,7 +841,7 @@ def main() -> None:
 
     @_slot_guard
     def _on_media_learn_cancel_requested() -> None:
-        _cancel_media_learn()
+        _cancel_actions_learn()
 
     @_slot_guard
     def _on_media_channel_changed(action: str, midi_channel: int) -> None:
@@ -738,10 +852,148 @@ def main() -> None:
         _refresh_media_actions_window()
         _push_media_bindings_to_midi()
 
+    @_slot_guard
+    def _on_command_add_requested() -> None:
+        commands = config.get_midi_user_commands()
+        commands.append({"id": uuid.uuid4().hex, "name": "", "command": ""})
+        _persist_user_commands(commands)
+
+    @_slot_guard
+    def _on_command_name_changed(command_id: str, name: str) -> None:
+        commands = config.get_midi_user_commands()
+        updated: list[dict[str, object]] = []
+        found = False
+        for entry in commands:
+            if entry.get("id") == command_id:
+                found = True
+                changed = dict(entry)
+                changed["name"] = name
+                updated.append(changed)
+            else:
+                updated.append(entry)
+        if found:
+            _persist_user_commands(updated)
+
+    @_slot_guard
+    def _on_command_learn_requested(command_id: str) -> None:
+        if _command_learn_id == command_id:
+            _set_command_learn(None)
+        else:
+            _set_command_learn(command_id)
+
+    @_slot_guard
+    def _on_command_clear_requested(command_id: str) -> None:
+        commands = config.get_midi_user_commands()
+        updated: list[dict[str, object]] = []
+        found = False
+        for entry in commands:
+            if entry.get("id") == command_id:
+                found = True
+                changed = dict(entry)
+                changed.pop("midi_channel", None)
+                changed.pop("kind", None)
+                changed.pop("number", None)
+                updated.append(changed)
+            else:
+                updated.append(entry)
+        if _command_learn_id == command_id:
+            _set_command_learn(None)
+        if found:
+            _persist_user_commands(updated)
+
+    @_slot_guard
+    def _on_command_delete_requested(command_id: str) -> None:
+        if _command_learn_id == command_id:
+            _set_command_learn(None)
+        commands = [entry for entry in config.get_midi_user_commands() if entry.get("id") != command_id]
+        _persist_user_commands(commands)
+
+    @_slot_guard
+    def _on_command_edit_requested(command_id: str) -> None:
+        entry = _command_by_id(command_id)
+        if entry is None:
+            return
+        current = entry.get("command")
+        dialog = CommandEditDialog(current if isinstance(current, str) else "", media_window)
+        if not dialog.exec():
+            return
+        commands = config.get_midi_user_commands()
+        updated: list[dict[str, object]] = []
+        found = False
+        for item in commands:
+            if item.get("id") == command_id:
+                found = True
+                changed = dict(item)
+                changed["command"] = dialog.command_text()
+                updated.append(changed)
+            else:
+                updated.append(item)
+        if found:
+            _persist_user_commands(updated)
+
+    @_slot_guard
+    def _on_command_channel_changed(command_id: str, midi_channel: int) -> None:
+        commands = config.get_midi_user_commands()
+        updated: list[dict[str, object]] = []
+        changed_binding = False
+        for entry in commands:
+            if entry.get("id") != command_id:
+                updated.append(entry)
+                continue
+            if _command_binding_key(entry) is None:
+                return
+            changed = dict(entry)
+            changed["midi_channel"] = max(0, min(15, int(midi_channel)))
+            updated.append(changed)
+            changed_binding = True
+        if changed_binding:
+            _persist_user_commands(updated)
+
+    def _bind_command(command_id: str, midi_ch: int, kind: str, number: int) -> None:
+        commands = config.get_midi_user_commands()
+        updated: list[dict[str, object]] = []
+        found = False
+        for entry in commands:
+            if entry.get("id") == command_id:
+                found = True
+                changed = dict(entry)
+                changed["midi_channel"] = int(midi_ch)
+                changed["kind"] = kind
+                changed["number"] = int(number)
+                updated.append(changed)
+            else:
+                updated.append(entry)
+        if found:
+            _persist_user_commands(updated)
+
+    def _dispatch_user_command(midi_ch: int, number: int, val: int, kind: str) -> None:
+        nonlocal _media_cc_consumed
+        command_id = command_for_event(
+            midi_ch,
+            number,
+            val,
+            config.get_midi_user_commands(),
+            kind=kind,
+        )
+        if command_id is None:
+            return
+        _media_cc_consumed = True
+        if not _command_cooldown.allow(command_id, time.monotonic()):
+            logger.debug("User command %s ignored during cooldown", command_id)
+            return
+        entry = _command_by_id(command_id)
+        command_line = ""
+        if entry is not None:
+            raw = entry.get("command")
+            if isinstance(raw, str):
+                command_line = raw
+        launch_user_command(command_line)
+
     def _on_midi_event_for_media(midi_ch: int, number: int, val: int, kind: str) -> None:
         nonlocal _last_media_player, _media_cc_consumed
         _media_cc_consumed = False
         try:
+            # Media Learn wins over command Learn if both were somehow active.
             if _media_learn_action is not None:
                 if not event_is_press(kind, val):
                     return
@@ -757,17 +1009,7 @@ def main() -> None:
                 _set_media_learn_action(None)
                 _media_cc_consumed = True
                 if conflict is not None:
-                    parent = media_window if media_window.isVisible() else window
-                    if conflict == "occupied":
-                        detail = "already occupied"
-                    else:
-                        detail = f"already bound to {conflict}"
-                    label = "Note" if kind == KIND_NOTE else "CC"
-                    QMessageBox.warning(
-                        parent,
-                        "MIDI Actions",
-                        f"MIDI channel {midi_ch + 1} {label} {number} is {detail}.",
-                    )
+                    _warn_learn_conflict(midi_ch, number, kind, conflict)
                     return
                 config.set_media_midi_binding(action, midi_ch, number, kind=kind)
                 _refresh_media_actions_window()
@@ -775,6 +1017,39 @@ def main() -> None:
                 logger.info(
                     "Media MIDI learned: action=%s midi_ch=%d kind=%s number=%d",
                     action,
+                    midi_ch,
+                    kind,
+                    number,
+                )
+                return
+            if _command_learn_id is not None:
+                if not event_is_press(kind, val):
+                    return
+                command_id = _command_learn_id
+                conflict = command_binding_conflict(
+                    command_id,
+                    midi_ch,
+                    number,
+                    config.get_midi_user_commands(),
+                    _occupied_for_command_learn(),
+                    kind=kind,
+                )
+                _set_command_learn(None)
+                _media_cc_consumed = True
+                if conflict is not None:
+                    shown = conflict
+                    if conflict != "occupied":
+                        other = _command_by_id(conflict)
+                        if other is not None:
+                            name = other.get("name")
+                            if isinstance(name, str) and name:
+                                shown = name
+                    _warn_learn_conflict(midi_ch, number, kind, shown)
+                    return
+                _bind_command(command_id, midi_ch, kind, number)
+                logger.info(
+                    "Command MIDI learned: id=%s midi_ch=%d kind=%s number=%d",
+                    command_id,
                     midi_ch,
                     kind,
                     number,
@@ -794,6 +1069,9 @@ def main() -> None:
             )
             if service is not None:
                 _last_media_player = service
+            if _media_cc_consumed:
+                return
+            _dispatch_user_command(midi_ch, number, val, kind)
         except Exception:
             logger.exception("_on_midi_event_for_media: unhandled exception")
 
@@ -820,7 +1098,7 @@ def main() -> None:
         @_slot_guard
         def on_connection_changed(self, connected: bool) -> None:
             if not connected:
-                _cancel_media_learn()
+                _cancel_actions_learn()
 
     _media_cc_bridge = _MediaCcBridge(window)
     window.settings_panel.media_actions_requested.connect(_on_media_actions_requested)
@@ -828,11 +1106,19 @@ def main() -> None:
     media_window.clear_requested.connect(_on_media_clear_requested)
     media_window.learn_cancel_requested.connect(_on_media_learn_cancel_requested)
     media_window.channel_changed.connect(_on_media_channel_changed)
+    media_window.command_add_requested.connect(_on_command_add_requested)
+    media_window.command_name_changed.connect(_on_command_name_changed)
+    media_window.command_learn_requested.connect(_on_command_learn_requested)
+    media_window.command_clear_requested.connect(_on_command_clear_requested)
+    media_window.command_delete_requested.connect(_on_command_delete_requested)
+    media_window.command_edit_requested.connect(_on_command_edit_requested)
+    media_window.command_channel_changed.connect(_on_command_channel_changed)
     # Connect media first so Learn/dispatch run before volume/profile handlers.
     midi.midi_cc_received.connect(_media_cc_bridge.on_cc)
     midi.midi_note_received.connect(_media_cc_bridge.on_note)
     midi.connection_changed.connect(_media_cc_bridge.on_connection_changed)
     _push_media_bindings_to_midi()
+    _push_command_bindings_to_midi()
     _refresh_media_actions_window()
 
     # MIDI CC Received → Learn handshake
@@ -894,6 +1180,7 @@ def main() -> None:
         midi.update_mappings(config.get_all_midi_mappings())
         midi.update_mute_mappings(config.get_all_midi_mute_mappings())
         midi.update_media_bindings(set(_current_media_bindings().values()))
+        midi.update_command_bindings(set(_current_command_binding_keys()))
         midi.set_profile_ccs(
             config.profile_midi_next_cc,
             config.profile_midi_prev_cc,
@@ -1060,9 +1347,11 @@ def main() -> None:
                 midi_ch,
                 cc,
                 _current_media_bindings(),
-                _media_learn_action is not None,
+                _media_learn_action is not None or _command_learn_id is not None,
                 _media_cc_consumed,
             ):
+                return
+            if (midi_ch, KIND_CC, cc) in _current_command_binding_keys():
                 return
             target = _profile_cc_learn_target
             _profile_cc_learn_target = None

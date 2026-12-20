@@ -146,6 +146,8 @@ class MidiThread(QThread):
         self._mute_cc_map: dict[MidiKey, int] = {}
         self._media_cc_keys: set[MidiKey] = set()
         self._media_learn_active: bool = False
+        self._command_cc_keys: set[MidiKey] = set()
+        self._command_learn_active: bool = False
         self._map_lock = threading.RLock()
         self._last_values: dict[tuple[int, int], int] = {}
         # Coalesces CC volume bursts to 50 Hz per binding while guaranteeing
@@ -255,6 +257,19 @@ class MidiThread(QThread):
         with self._map_lock:
             self._media_learn_active = bool(active)
         logger.debug("MIDI media Learn %s", "active" if active else "inactive")
+
+    def update_command_bindings(self, keys: set[tuple[int, int] | MidiKey]) -> None:
+        """Remember command keys so they skip fader/mute/profile side effects."""
+        normalized = {_normalize_binding_key(key) for key in keys}
+        with self._map_lock:
+            self._command_cc_keys = normalized
+        logger.debug("MIDI command bindings updated: %s", normalized)
+
+    def set_command_learn_active(self, active: bool) -> None:
+        """Skip fader/mute/profile side effects for every CC while command Learn waits."""
+        with self._map_lock:
+            self._command_learn_active = bool(active)
+        logger.debug("MIDI command Learn %s", "active" if active else "inactive")
 
     def set_profile_ccs(
         self,
@@ -695,7 +710,12 @@ class MidiThread(QThread):
         self.midi_note_received.emit(midi_ch, note, velocity)
         key: MidiKey = (midi_ch, KIND_NOTE, note)
         with self._map_lock:
-            skip_mixer = self._media_learn_active or key in self._media_cc_keys
+            skip_mixer = (
+                self._media_learn_active
+                or self._command_learn_active
+                or key in self._media_cc_keys
+                or key in self._command_cc_keys
+            )
             mute_ch = None if skip_mixer else self._mute_cc_map.get(key)
         if mute_ch is not None:
             self.midi_mute_toggled.emit(mute_ch)
@@ -710,11 +730,17 @@ class MidiThread(QThread):
         # 1. Always emit for Learn handshake
         self.midi_cc_received.emit(midi_ch, cc, val)
 
-        # Media bindings and an active media Learn session are handled on the
+        # Media/command bindings and an active Learn session are handled on the
         # GUI side. Skip fader, mute, and profile side effects so a candidate
-        # or matched media CC cannot move those controls.
+        # or matched key cannot move those controls. Media Learn still wins
+        # over command Learn in the GUI handler if both were somehow active.
         with self._map_lock:
-            skip_mixer = self._media_learn_active or mute_key in self._media_cc_keys
+            skip_mixer = (
+                self._media_learn_active
+                or self._command_learn_active
+                or mute_key in self._media_cc_keys
+                or mute_key in self._command_cc_keys
+            )
         if skip_mixer:
             return
 

@@ -63,6 +63,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,60 @@ SPECIAL_APPS: frozenset[str] = frozenset({"system master", "other apps"})
 
 # Global MIDI media transport actions stored under settings.media_midi_bindings.
 MEDIA_MIDI_ACTIONS: frozenset[str] = frozenset({"play_pause", "next", "previous", "stop"})
+
+_MIDI_USER_COMMAND_BINDING_KEYS = ("midi_channel", "kind", "number")
+
+
+def _sanitize_midi_user_command(entry: object) -> dict[str, object] | None:
+    """Return a copied command object, or None if the entry is malformed."""
+    if not isinstance(entry, dict):
+        logger.debug("Dropping malformed MIDI user command (not a dict): %s", entry)
+        return None
+    command_id = entry.get("id")
+    name = entry.get("name")
+    command = entry.get("command")
+    if not isinstance(command_id, str) or not command_id:
+        logger.debug("Dropping MIDI user command with invalid id: %s", entry)
+        return None
+    if not isinstance(name, str) or not isinstance(command, str):
+        logger.debug("Dropping MIDI user command with invalid name/command: %s", entry)
+        return None
+    stored: dict[str, object] = {
+        "id": command_id,
+        "name": name,
+        "command": command,
+    }
+    present = [key for key in _MIDI_USER_COMMAND_BINDING_KEYS if key in entry]
+    if not present:
+        return stored
+    if len(present) != len(_MIDI_USER_COMMAND_BINDING_KEYS):
+        logger.debug("Dropping MIDI user command with incomplete binding: %s", entry)
+        return None
+    try:
+        midi_channel = int(entry["midi_channel"])
+        kind = entry["kind"]
+        number = int(entry["number"])
+    except (TypeError, ValueError):
+        logger.debug("Dropping MIDI user command with invalid binding: %s", entry)
+        return None
+    if not isinstance(kind, str) or not kind:
+        logger.debug("Dropping MIDI user command with invalid kind: %s", entry)
+        return None
+    stored["midi_channel"] = midi_channel
+    stored["kind"] = kind
+    stored["number"] = number
+    return stored
+
+
+def _sanitize_midi_user_commands(raw: Sequence[object]) -> list[dict[str, object]]:
+    """Copy valid MIDI user commands and drop malformed entries."""
+    cleaned: list[dict[str, object]] = []
+    for entry in raw:
+        stored = _sanitize_midi_user_command(entry)
+        if stored is not None:
+            cleaned.append(stored)
+    return cleaned
+
 
 # ---------------------------------------------------------------------------
 # Default configuration
@@ -116,6 +171,8 @@ def _default_settings(num_channels: int = 5) -> dict[str, Any]:
         "update_dismissed_version": None,
         # Windows GUI: "system" (native Qt/Windows style) or "nativmix" (custom Fusion palette)
         "ui_theme": "system",
+        # Global MIDI user commands (name, shell line, optional binding)
+        "midi_user_commands": [],
     }
 
 
@@ -438,6 +495,29 @@ class ConfigManager(QObject):
                     "cc": int(cc),
                 }
         settings["media_midi_bindings"] = bindings
+        self.save()
+        self.settings_changed.emit()
+
+    def get_midi_user_commands(self) -> list[dict[str, object]]:
+        """Return a copy of stored MIDI user commands, dropping malformed entries."""
+        raw = self._data.get("settings", {}).get("midi_user_commands", [])
+        if not isinstance(raw, list):
+            logger.debug("Ignoring malformed midi_user_commands value: %s", raw)
+            return []
+        return _sanitize_midi_user_commands(raw)
+
+    def set_midi_user_commands(self, commands: list[dict[str, object]]) -> None:
+        """Store MIDI user commands.
+
+        Writes only ``settings.midi_user_commands``. Malformed entries are
+        dropped. Media bindings and channel fields are left unchanged.
+        """
+        settings = self._data.setdefault("settings", {})
+        if not isinstance(commands, list):
+            logger.debug("Ignoring malformed midi_user_commands assignment: %s", commands)
+            settings["midi_user_commands"] = []
+        else:
+            settings["midi_user_commands"] = _sanitize_midi_user_commands(commands)
         self.save()
         self.settings_changed.emit()
 

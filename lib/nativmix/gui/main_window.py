@@ -1549,6 +1549,7 @@ class MainWindow(QMainWindow):
         # newly bound CC does not also jump the crossfader position.
         self._crossfader_learn_absorb_cc = False
         self._media_learn_active = False
+        self._command_learn_active = False
 
         # Debounce crossfader-position persistence so dragging the bar (or a
         # fast poti/CC sweep) doesn't rewrite the profile JSON on every tick.
@@ -3050,18 +3051,53 @@ class MainWindow(QMainWindow):
         """Remember whether MIDI Actions Learn is waiting for a CC."""
         self._media_learn_active = bool(active)
 
+    def set_command_learn_active(self, active: bool) -> None:
+        """Remember whether a user-command Learn session is waiting for a key."""
+        self._command_learn_active = bool(active)
+
     def media_cc_blocks_other_handlers(self, midi_channel: int, cc: int, kind: str = "cc") -> bool:
-        """True when media Learn is active or this pair is a media binding."""
+        """True when media/command Learn is active or this pair is a media or command binding."""
         bindings: dict[str, tuple[int, str, int]] = {}
         for action in MEDIA_ACTIONS:
             pair = self._config.get_media_midi_binding(action)
             if pair is not None:
                 bindings[action] = pair
-        return media_cc_blocks_other_handlers(
+        if media_cc_blocks_other_handlers(
             midi_channel,
             cc,
             bindings,
             self._media_learn_active,
+            kind=kind,
+        ):
+            return True
+        command_bindings: dict[str, tuple[int, int] | tuple[int, str, int]] = {}
+        for entry in self._config.get_midi_user_commands():
+            command_id = entry.get("id")
+            midi_ch = entry.get("midi_channel")
+            number = entry.get("number")
+            if not isinstance(command_id, str) or not command_id:
+                continue
+            if midi_ch is None or number is None:
+                continue
+            if isinstance(midi_ch, bool) or not isinstance(midi_ch, int | str):
+                logger.debug("Ignoring malformed command binding in Learn gate: %s", entry)
+                continue
+            if isinstance(number, bool) or not isinstance(number, int | str):
+                logger.debug("Ignoring malformed command binding in Learn gate: %s", entry)
+                continue
+            try:
+                command_bindings[command_id] = (
+                    int(midi_ch),
+                    str(entry.get("kind") or "cc"),
+                    int(number),
+                )
+            except (TypeError, ValueError):
+                logger.debug("Ignoring malformed command binding in Learn gate: %s", entry)
+        return media_cc_blocks_other_handlers(
+            midi_channel,
+            cc,
+            command_bindings,
+            self._command_learn_active,
             kind=kind,
         )
 
