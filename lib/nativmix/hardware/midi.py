@@ -135,6 +135,8 @@ class MidiThread(QThread):
         # (midi_channel, cc) -> NativMix channel_index
         self._cc_map: dict[tuple[int, int], int] = {}
         self._mute_cc_map: dict[tuple[int, int], int] = {}
+        self._media_cc_keys: set[tuple[int, int]] = set()
+        self._media_learn_active: bool = False
         self._map_lock = threading.RLock()
         self._last_values: dict[tuple[int, int], int] = {}
         # Coalesces CC volume bursts to 50 Hz per binding while guaranteeing
@@ -227,6 +229,18 @@ class MidiThread(QThread):
         with self._map_lock:
             self._mute_cc_map = dict(mappings)
         logger.debug("MIDI Mute CC mappings updated: %s", mappings)
+
+    def update_media_bindings(self, keys: set[tuple[int, int]]) -> None:
+        """Remember media ``(midi_channel, cc)`` pairs so they skip fader/mute/profile."""
+        with self._map_lock:
+            self._media_cc_keys = set(keys)
+        logger.debug("MIDI media bindings updated: %s", keys)
+
+    def set_media_learn_active(self, active: bool) -> None:
+        """Skip fader/mute/profile side effects for every CC while media Learn waits."""
+        with self._map_lock:
+            self._media_learn_active = bool(active)
+        logger.debug("MIDI media Learn %s", "active" if active else "inactive")
 
     def set_profile_ccs(
         self,
@@ -652,6 +666,14 @@ class MidiThread(QThread):
 
         # 1. Always emit for Learn handshake
         self.midi_cc_received.emit(midi_ch, cc, val)
+
+        # Media bindings and an active media Learn session are handled on the
+        # GUI side. Skip fader, mute, and profile side effects so a candidate
+        # or matched media CC cannot move those controls.
+        with self._map_lock:
+            skip_mixer = self._media_learn_active or key in self._media_cc_keys
+        if skip_mixer:
+            return
 
         # 2. Check if mapped to a fader — throttled to 50 Hz per binding (20 ms)
         with self._map_lock:

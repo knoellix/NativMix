@@ -271,6 +271,7 @@ class SettingsPanel(QGroupBox):
     save_profile_requested = pyqtSignal()  # save current channel state to active profile
     restore_fader_positions_changed = pyqtSignal(bool)  # toggled on/off
     crossfader_enabled_changed = pyqtSignal(bool)  # "Enable A/B crossfader" toggled
+    media_actions_requested = pyqtSignal()  # open the global MIDI Actions window
 
     def __init__(self, config, connected_port: str | None = None, profile_manager=None, parent=None) -> None:
         from nativmix.metadata import __version__
@@ -357,6 +358,10 @@ class SettingsPanel(QGroupBox):
         self._midi_fader_feedback_cb.setChecked(self._config.midi_fader_feedback)
         self._midi_fader_feedback_cb.toggled.connect(self._on_midi_fader_feedback_toggled)
         midi_opts_layout.addWidget(self._midi_fader_feedback_cb)
+        self._midi_actions_btn = QPushButton("MIDI Actions")
+        self._midi_actions_btn.setToolTip("Bind Play/Pause, Next, Previous, and Stop to MIDI buttons.")
+        self._midi_actions_btn.clicked.connect(self._on_midi_actions_clicked)
+        midi_opts_layout.addWidget(self._midi_actions_btn)
         midi_opts_layout.addStretch()
 
         root_layout.addLayout(midi_opts_layout)
@@ -1175,6 +1180,11 @@ class SettingsPanel(QGroupBox):
             logger.debug("Delete profile ignored — only one profile exists")
             return
         self.delete_profile_requested.emit(active_id)
+
+    @_slot_guard
+    @pyqtSlot(bool)
+    def _on_midi_actions_clicked(self, checked: bool = False) -> None:
+        self.media_actions_requested.emit()
 
     def _start_profile_cc_learn(self, target: str) -> None:
         """Start MIDI-learn for a profile CC. target: 'next', 'prev', 'direct'."""

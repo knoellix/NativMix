@@ -56,7 +56,7 @@ from nativmix.audio.easyeffects_hold import (
 )
 from nativmix.utils import routing
 from nativmix.utils.config_manager import ConfigManager
-from nativmix.utils.proc_resolver import invalidate_cache, is_generic_pa_name, resolve_app_name
+from nativmix.utils.proc_resolver import invalidate_cache, is_generic_pa_name, resolve_stream_app_name
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,20 @@ def _pa_name_fallback(proplist: dict[str, str]) -> str:
         or str(proplist.get("media.name", "") or "")
         or str(proplist.get("node.name", "") or "")
         or "Unknown"
+    )
+
+
+def _stream_process_binary(proplist: dict[str, str]) -> str:
+    """``application.process.binary`` from a Pulse/PipeWire proplist."""
+    return str(proplist.get("application.process.binary", "") or "")
+
+
+def _resolve_stream_name(pid: int, props: dict[str, str]) -> str:
+    """App name for a stream; Flatpak-safe against foreign PID namespaces."""
+    return resolve_stream_app_name(
+        pid,
+        fallback=_pa_name_fallback(props),
+        stream_binary=_stream_process_binary(props),
     )
 
 
@@ -616,7 +630,11 @@ class _AudioListenerThread(QThread):
         pa_fallback = _pa_name_fallback(props)
 
         # Full /proc-based resolution with Electron/Chromium hack
-        app_name = resolve_app_name(pid, fallback=pa_fallback)
+        app_name = resolve_stream_app_name(
+            pid,
+            fallback=pa_fallback,
+            stream_binary=_stream_process_binary(props),
+        )
 
         # Warn when the name is still generic after resolution — this means
         # either pid=0 (virtual PipeWire node, unfixable) or the app is not
@@ -1390,7 +1408,7 @@ class PipeWireManager(AudioBackendBase):
                                 pid = int(pid_str)
                             except ValueError:
                                 pid = 0
-                            resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                            resolved = _resolve_stream_name(pid, props)
                             if resolved.lower() not in removed:
                                 continue
 
@@ -1434,7 +1452,7 @@ class PipeWireManager(AudioBackendBase):
                                 pid = int(pid_str)
                             except ValueError:
                                 pid = 0
-                            resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                            resolved = _resolve_stream_name(pid, props)
                             if resolved.lower() not in added:
                                 continue
                             if self._config.is_app_routing_paused(channel_index, resolved):
@@ -1551,7 +1569,7 @@ class PipeWireManager(AudioBackendBase):
                         pid = int(pid_str)
                     except ValueError:
                         pid = 0
-                    resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                    resolved = _resolve_stream_name(pid, props)
 
                     target_ch = self._config.find_channel_for_app(resolved)
                     # Ignore channels in hardware mode
@@ -1866,7 +1884,7 @@ class PipeWireManager(AudioBackendBase):
                     pid = int(pid_str)
                 except ValueError:
                     pid = 0
-                resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props)).lower()
+                resolved = _resolve_stream_name(pid, props).lower()
                 if resolved in target_ch_apps or (
                     other_apps and resolved not in assigned and resolved != "system master"
                 ):
@@ -1965,7 +1983,7 @@ class PipeWireManager(AudioBackendBase):
                     pid = int(pid_str)
                 except ValueError:
                     pid = 0
-                resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                resolved = _resolve_stream_name(pid, props)
 
                 if other_apps_mode:
                     if resolved.lower() not in assigned_apps and resolved.lower() != "system master":
@@ -2005,7 +2023,7 @@ class PipeWireManager(AudioBackendBase):
                     pid = int(pid_str)
                 except ValueError:
                     pid = 0
-                resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                resolved = _resolve_stream_name(pid, props)
 
                 if other_apps_mode:
                     if resolved.lower() not in assigned_apps and resolved.lower() != "system master":
@@ -2121,7 +2139,7 @@ class PipeWireManager(AudioBackendBase):
                         pid = int(pid_str)
                     except ValueError:
                         pid = 0
-                    resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                    resolved = _resolve_stream_name(pid, props)
 
                     if other_apps_mode:
                         if resolved.lower() not in assigned_apps and resolved.lower() != "system master":
@@ -2681,7 +2699,7 @@ class PipeWireManager(AudioBackendBase):
                         pid = int(pid_str)
                     except ValueError:
                         pid = 0
-                    resolved = resolve_app_name(pid, fallback=_pa_name_fallback(props))
+                    resolved = _resolve_stream_name(pid, props)
 
                     if resolved.lower() not in app_names:
                         continue

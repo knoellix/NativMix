@@ -32,6 +32,8 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from nativmix.utils.paths import is_flatpak
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -55,6 +57,9 @@ _PATH_FRAGMENTS: tuple[tuple[str, str], ...] = (
     ("whatsapp", "WhatsApp"),
     ("telegram", "Telegram"),
     ("element", "Element"),
+    # TeamSpeak before "teams": /opt/teamspeak3 must not match Microsoft Teams.
+    ("teamspeak3", "TeamSpeak"),
+    ("teamspeak", "TeamSpeak"),
     ("teams", "Microsoft Teams"),
     ("zoom", "Zoom"),
     ("brave", "Brave"),
@@ -121,6 +126,10 @@ _BINARY_MAP: dict[str, str] = {
     "signal-desktop": "Signal",
     "telegram-desktop": "Telegram",
     "element-desktop": "Element",
+    "teamspeak3": "TeamSpeak",
+    "teamspeak": "TeamSpeak",
+    "ts3client": "TeamSpeak",
+    "ts3client_linux_amd64": "TeamSpeak",
     "teams": "Microsoft Teams",
     "code": "VS Code",
     "brave": "Brave Browser",
@@ -282,6 +291,28 @@ def _path_components(path: str) -> list[str]:
 def _path_has_fragment(path: str, fragment: str) -> bool:
     """True if *fragment* appears as a full path component in *path*."""
     return fragment.lower() in _path_components(path)
+
+
+def _path_contains_dir(path: str, directory: str) -> bool:
+    """True if *directory* occurs in *path* on a component boundary.
+
+    ``/opt/teams`` matches ``/opt/teams/app`` but not ``/opt/teamspeak3``.
+    """
+    lower = path.lower().replace("\\", "/")
+    needle = directory.lower().replace("\\", "/").rstrip("/")
+    if not needle:
+        return False
+    start = 0
+    while True:
+        idx = lower.find(needle, start)
+        if idx < 0:
+            return False
+        end = idx + len(needle)
+        left_ok = idx == 0 or lower[idx - 1] == "/"
+        right_ok = end >= len(lower) or lower[end] == "/"
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
 
 
 def _path_has_config_fragment(path: str, fragment: str) -> bool:
@@ -568,11 +599,13 @@ def _resolve_via_path_hints(pid: int, args: list[str]) -> str | None:
         if name:
             return name
 
-    for fragment, name in _PATH_FRAGMENTS:
-        if fragment in _BROWSER_PATH_FRAGMENTS:
-            continue
-        if _proc_provider.check_fd_for_path(pid, f"/opt/{fragment}") is True:
-            return name
+    for target in _iter_fd_targets(pid):
+        for fragment, name in _PATH_FRAGMENTS:
+            if fragment in _BROWSER_PATH_FRAGMENTS:
+                continue
+            # Component boundary: /opt/teams must not hit /opt/teamspeak3.
+            if _path_contains_dir(target, f"/opt/{fragment}"):
+                return name
 
     return None
 
@@ -686,6 +719,74 @@ def resolve_app_name(pid: int, fallback: str = "Unknown") -> str:
 
     logger.debug("resolve_app_name: pid=%d → fallback '%s'", pid, fallback)
     return fallback
+
+
+def _is_own_identity(name: str) -> bool:
+    """True when *name* is NativMix itself (display name or Flatpak id)."""
+    normalized = "".join(name.lower().split())
+    return normalized in {"nativmix", "net.knoellix.nativmix"}
+
+
+def _local_cmdline_binary(pid: int) -> str | None:
+    """Basename of the local ``/proc/<pid>`` argv0, or None if unreadable."""
+    if pid <= 0 or _proc_provider is None:
+        return None
+    args = _proc_provider.get_cmdline(pid)
+    if not args:
+        return None
+    first = args[0]
+    if isinstance(first, bytes):
+        text = first.decode("utf-8", errors="replace")
+    else:
+        text = str(first)
+    base = os.path.basename(text.strip()).lower()
+    return base or None
+
+
+def _stream_identity(fallback: str, stream_binary: str) -> str:
+    """Best name from PipeWire metadata when ``/proc`` must not be trusted."""
+    if fallback and not is_generic_pa_name(fallback) and not _is_own_identity(fallback):
+        return fallback
+    base = os.path.basename(stream_binary).lower() if stream_binary else ""
+    if base in _BINARY_MAP:
+        return _BINARY_MAP[base]
+    if base and base not in _GENERIC_BINARIES and not is_generic_pa_name(base):
+        return stream_binary
+    return fallback
+
+
+def resolve_stream_app_name(pid: int, fallback: str = "Unknown", stream_binary: str = "") -> str:
+    """Resolve a stream name, distrusting ``/proc`` PIDs inside a Flatpak sandbox.
+
+    PipeWire reports the *host* PID. A Flatpak NativMix has its own PID
+    namespace, so that number can name a different local process (often
+    NativMix itself, shown as ``Nativmix``). When the local process does not
+    match the stream binary, or ``/proc`` resolves to NativMix while the
+    stream metadata names another app, keep the PipeWire identity.
+    """
+    resolved = resolve_app_name(pid, fallback=fallback)
+    if not is_flatpak() or pid <= 0:
+        return resolved
+
+    local_binary = _local_cmdline_binary(pid)
+    stream_base = os.path.basename(stream_binary).lower() if stream_binary else ""
+    binary_mismatch = bool(stream_base and local_binary and stream_base != local_binary)
+    own_collision = (
+        _is_own_identity(resolved) and not _is_own_identity(fallback) and not _is_own_identity(stream_binary)
+    )
+    if not binary_mismatch and not own_collision:
+        return resolved
+
+    trusted = _stream_identity(fallback, stream_binary)
+    logger.debug(
+        "resolve_stream_app_name: pid=%d flatpak /proc '%s' distrusted → '%s' (binary=%r local=%r)",
+        pid,
+        resolved,
+        trusted,
+        stream_binary,
+        local_binary,
+    )
+    return trusted
 
 
 def invalidate_cache() -> None:

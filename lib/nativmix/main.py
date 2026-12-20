@@ -25,7 +25,7 @@ import setproctitle
 from PyQt6.QtCore import QObject, QSocketNotifier, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QIcon
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import QApplication, QStyleFactory
+from PyQt6.QtWidgets import QApplication, QMessageBox, QStyleFactory
 
 APP_NAME = "nativmix"
 # Qt6 setDesktopFileName requires the name WITHOUT the .desktop suffix
@@ -505,10 +505,20 @@ def main() -> None:
         raise RuntimeError(f"Unsupported platform: {os_name}")
 
     from nativmix.gui.main_window import MainWindow
+    from nativmix.gui.media_actions_window import MediaActionsWindow
     from nativmix.gui.tray_icon import TrayIcon
     from nativmix.hardware.arduino import ArduinoThread
     from nativmix.hardware.midi import MidiThread
     from nativmix.utils.config_manager import ConfigManager
+    from nativmix.utils.media_control import (
+        MEDIA_ACTIONS,
+        collect_occupied_media_bindings,
+        create_media_backend,
+        dispatch_media_cc,
+        media_action_for_cc,
+        media_binding_conflict,
+        profile_learn_blocked_by_media,
+    )
     from nativmix.utils.profile_manager import ProfileManager
     from nativmix.utils.qt_utils import _slot_guard
     from nativmix.utils.sleep_watcher import SleepWatcher
@@ -635,6 +645,168 @@ def main() -> None:
     # AutoConnection queues from MidiThread onto the GUI thread — a nested
     # plain callable would run on the worker and touch widgets off-thread).
     midi.midi_volumes_changed.connect(window.on_midi_volumes_changed)
+
+    # ── Global media MIDI Actions ───────────────────────────────────────
+    media_backend = create_media_backend()
+    media_window = MediaActionsWindow(window)
+    _media_learn_action: str | None = None
+    _last_media_player: str | None = None
+    _media_cc_consumed: bool = False
+
+    def _current_media_bindings() -> dict[str, tuple[int, int]]:
+        bindings: dict[str, tuple[int, int]] = {}
+        for action in MEDIA_ACTIONS:
+            pair = config.get_media_midi_binding(action)
+            if pair is not None:
+                bindings[action] = pair
+        return bindings
+
+    def _refresh_media_actions_window() -> None:
+        for action in MEDIA_ACTIONS:
+            pair = config.get_media_midi_binding(action)
+            if pair is None:
+                media_window.set_binding(action, None, None)
+            else:
+                media_window.set_binding(action, pair[0], pair[1])
+        media_window.set_learning(_media_learn_action)
+
+    def _push_media_bindings_to_midi() -> None:
+        midi.update_media_bindings(set(_current_media_bindings().values()))
+
+    def _occupied_for_media_learn() -> set[tuple[int, int] | int]:
+        profile_ccs: list[int | None] = [
+            config.profile_midi_next_cc,
+            config.profile_midi_prev_cc,
+            *profile_manager.direct_cc_map.keys(),
+        ]
+        return collect_occupied_media_bindings(
+            config.get_all_midi_mappings(),
+            config.get_all_midi_mute_mappings(),
+            config.get_crossfader_midi_binding(),
+            profile_ccs,
+        )
+
+    def _set_media_learn_action(action: str | None) -> None:
+        nonlocal _media_learn_action
+        _media_learn_action = action
+        window.set_media_learn_active(action is not None)
+        midi.set_media_learn_active(action is not None)
+        media_window.set_learning(action)
+
+    def _cancel_media_learn() -> None:
+        if _media_learn_action is None:
+            media_window.set_learning(None)
+            midi.set_media_learn_active(False)
+            window.set_media_learn_active(False)
+            return
+        _set_media_learn_action(None)
+
+    @_slot_guard
+    def _on_media_actions_requested() -> None:
+        _refresh_media_actions_window()
+        media_window.show()
+        media_window.raise_()
+        media_window.activateWindow()
+
+    @_slot_guard
+    def _on_media_learn_requested(action: str) -> None:
+        if _media_learn_action == action:
+            _set_media_learn_action(None)
+        else:
+            _set_media_learn_action(action)
+
+    @_slot_guard
+    def _on_media_clear_requested(action: str) -> None:
+        config.set_media_midi_binding(action, None, None)
+        if _media_learn_action == action:
+            _set_media_learn_action(None)
+        _refresh_media_actions_window()
+        _push_media_bindings_to_midi()
+
+    @_slot_guard
+    def _on_media_learn_cancel_requested() -> None:
+        _cancel_media_learn()
+
+    def _on_midi_cc_for_media(midi_ch: int, cc: int, val: int) -> None:
+        nonlocal _last_media_player, _media_cc_consumed
+        _media_cc_consumed = False
+        try:
+            if _media_learn_action is not None:
+                if val != 127:
+                    return
+                action = _media_learn_action
+                conflict = media_binding_conflict(
+                    action,
+                    midi_ch,
+                    cc,
+                    _current_media_bindings(),
+                    _occupied_for_media_learn(),
+                )
+                _set_media_learn_action(None)
+                _media_cc_consumed = True
+                if conflict is not None:
+                    parent = media_window if media_window.isVisible() else window
+                    if conflict == "occupied":
+                        detail = "already occupied"
+                    else:
+                        detail = f"already bound to {conflict}"
+                    QMessageBox.warning(
+                        parent,
+                        "MIDI Actions",
+                        f"MIDI channel {midi_ch + 1} CC {cc} is {detail}.",
+                    )
+                    return
+                config.set_media_midi_binding(action, midi_ch, cc)
+                _refresh_media_actions_window()
+                _push_media_bindings_to_midi()
+                logger.info(
+                    "Media MIDI learned: action=%s midi_ch=%d cc=%d",
+                    action,
+                    midi_ch,
+                    cc,
+                )
+                return
+            bindings = _current_media_bindings()
+            if media_action_for_cc(midi_ch, cc, val, bindings) is not None:
+                _media_cc_consumed = True
+            service = dispatch_media_cc(
+                midi_ch,
+                cc,
+                val,
+                bindings,
+                media_backend,
+                _last_media_player,
+            )
+            if service is not None:
+                _last_media_player = service
+        except Exception:
+            logger.exception("_on_midi_cc_for_media: unhandled exception")
+
+    class _MediaCcBridge(QObject):
+        """Queue media CC handling onto the GUI thread."""
+
+        @pyqtSlot(int, int, int)
+        @_slot_guard
+        def on_cc(self, midi_ch: int, cc: int, val: int) -> None:
+            _on_midi_cc_for_media(midi_ch, cc, val)
+
+        @pyqtSlot(bool)
+        @_slot_guard
+        def on_connection_changed(self, connected: bool) -> None:
+            if not connected:
+                _cancel_media_learn()
+
+    _media_cc_bridge = _MediaCcBridge(window)
+    window.settings_panel.media_actions_requested.connect(_on_media_actions_requested)
+    media_window.learn_requested.connect(_on_media_learn_requested)
+    media_window.clear_requested.connect(_on_media_clear_requested)
+    media_window.learn_cancel_requested.connect(_on_media_learn_cancel_requested)
+    # Connect media first so Learn/dispatch run before volume/profile handlers.
+    midi.midi_cc_received.connect(_media_cc_bridge.on_cc)
+    midi.connection_changed.connect(_media_cc_bridge.on_connection_changed)
+    _push_media_bindings_to_midi()
+    _refresh_media_actions_window()
+
     # MIDI CC Received → Learn handshake
     midi.midi_cc_received.connect(window.on_midi_cc_received)
 
@@ -692,6 +864,7 @@ def main() -> None:
         midi.set_mode(config.input_mode)
         midi.update_mappings(config.get_all_midi_mappings())
         midi.update_mute_mappings(config.get_all_midi_mute_mappings())
+        midi.update_media_bindings(set(_current_media_bindings().values()))
         midi.set_profile_ccs(
             config.profile_midi_next_cc,
             config.profile_midi_prev_cc,
@@ -854,6 +1027,14 @@ def main() -> None:
         try:
             if _profile_cc_learn_target is None or val != 127:
                 return
+            if profile_learn_blocked_by_media(
+                midi_ch,
+                cc,
+                _current_media_bindings(),
+                _media_learn_action is not None,
+                _media_cc_consumed,
+            ):
+                return
             target = _profile_cc_learn_target
             _profile_cc_learn_target = None
             if target == "next":
@@ -881,8 +1062,17 @@ def main() -> None:
         except Exception:
             logger.exception("_on_midi_cc_for_profile_learn: unhandled exception")
 
+    class _ProfileLearnBridge(QObject):
+        """Queue profile Learn onto the GUI thread."""
+
+        @pyqtSlot(int, int, int)
+        @_slot_guard
+        def on_cc(self, midi_ch: int, cc: int, val: int) -> None:
+            _on_midi_cc_for_profile_learn(midi_ch, cc, val)
+
+    _profile_learn_bridge = _ProfileLearnBridge(window)
     window.settings_panel.profile_cc_learn_started.connect(_on_profile_cc_learn_started)
-    midi.midi_cc_received.connect(_on_midi_cc_for_profile_learn)
+    midi.midi_cc_received.connect(_profile_learn_bridge.on_cc)
 
     def _on_delete_profile_requested(profile_id: str) -> None:
         try:

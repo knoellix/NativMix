@@ -308,6 +308,9 @@ def test_crossfader_learn_absorbs_same_tick_cc_position() -> None:
         def is_crossfader_learning(self) -> bool:
             return self._crossfader_midi_learning
 
+        def media_cc_blocks_other_handlers(self, midi_channel: int, cc: int) -> bool:
+            return False
+
         def apply_crossfader_position_external(self, position: float) -> None:
             self.moved.append(position)
 

@@ -75,6 +75,7 @@ from nativmix.gui.crossfader_layout import (
     window_min_width_for_strips,
 )
 from nativmix.gui.settings_panel import SETTINGS_PANEL_MIN_HEIGHT, SettingsPanel
+from nativmix.utils.media_control import MEDIA_ACTIONS, media_cc_blocks_other_handlers
 from nativmix.utils.paths import is_windows
 from nativmix.utils.proc_resolver import is_generic_pa_name
 from nativmix.utils.qt_utils import _slot_guard
@@ -964,6 +965,10 @@ class ChannelWidget(QFrame):
         """
         if self.is_waiting_for_midi():
             return
+        window = self.window()
+        checker = getattr(window, "media_cc_blocks_other_handlers", None)
+        if callable(checker) and checker(midi_channel, cc):
+            return
         mapped_cc = self._config.get_midi_cc(self._ch)
         mapped_midi_ch = self._config.get_midi_channel(self._ch)
         if mapped_cc is not None and cc == mapped_cc and midi_channel == mapped_midi_ch:
@@ -1531,6 +1536,7 @@ class MainWindow(QMainWindow):
         # reaches on_midi_cc_for_crossfader — absorb that one tick so the
         # newly bound CC does not also jump the crossfader position.
         self._crossfader_learn_absorb_cc = False
+        self._media_learn_active = False
 
         # Debounce crossfader-position persistence so dragging the bar (or a
         # fast poti/CC sweep) doesn't rewrite the profile JSON on every tick.
@@ -2270,6 +2276,8 @@ class MainWindow(QMainWindow):
         Mute-CC learn only captures on value==127 (button press) so fader
         movements cannot accidentally complete the learn.
         """
+        if self.media_cc_blocks_other_handlers(midi_channel, control_number):
+            return
         # Crossfader bar Learn takes precedence over per-channel learn so the
         # same CC event never also assigns to a channel.
         if self._crossfader_midi_learning:
@@ -2333,6 +2341,8 @@ class MainWindow(QMainWindow):
         """
         if self._crossfader_learn_absorb_cc:
             self._crossfader_learn_absorb_cc = False
+            return
+        if self.media_cc_blocks_other_handlers(midi_channel, control_number):
             return
         if self.is_crossfader_learning() or not self._config.get_crossfader_enabled():
             return
@@ -2545,6 +2555,8 @@ class MainWindow(QMainWindow):
         # 3. Cascade redraws to all channels (Labels, etc.)
         for ch in self._channels:
             ch.refresh_theme()
+        if hasattr(self, "_crossfader_bar"):
+            self._crossfader_bar.refresh_theme()
 
         self.repaint()
 
@@ -2987,6 +2999,24 @@ class MainWindow(QMainWindow):
     def is_crossfader_learning(self) -> bool:
         """True while the bar is waiting to capture a MIDI CC (gates CC → position)."""
         return self._crossfader_midi_learning
+
+    def set_media_learn_active(self, active: bool) -> None:
+        """Remember whether MIDI Actions Learn is waiting for a CC."""
+        self._media_learn_active = bool(active)
+
+    def media_cc_blocks_other_handlers(self, midi_channel: int, cc: int) -> bool:
+        """True when media Learn is active or this pair is a media binding."""
+        bindings: dict[str, tuple[int, int]] = {}
+        for action in MEDIA_ACTIONS:
+            pair = self._config.get_media_midi_binding(action)
+            if pair is not None:
+                bindings[action] = pair
+        return media_cc_blocks_other_handlers(
+            midi_channel,
+            cc,
+            bindings,
+            self._media_learn_active,
+        )
 
     def apply_crossfader_position_external(self, position: float) -> None:
         """Set position from hardware (USB poti / MIDI CC) and re-apply gains.

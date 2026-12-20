@@ -77,6 +77,9 @@ CONFIG_VERSION = 9
 # App names that have special routing semantics and cannot be mixed with regular apps.
 SPECIAL_APPS: frozenset[str] = frozenset({"system master", "other apps"})
 
+# Global MIDI media transport actions stored under settings.media_midi_bindings.
+MEDIA_MIDI_ACTIONS: frozenset[str] = frozenset({"play_pause", "next", "previous", "stop"})
+
 # ---------------------------------------------------------------------------
 # Default configuration
 # ---------------------------------------------------------------------------
@@ -369,6 +372,53 @@ class ConfigManager(QObject):
             logger.warning("Invalid MIDI CC value %d (must be 0-127), ignoring", cc)
             return
         self._data.setdefault("settings", {})["profile_midi_prev_cc"] = cc
+        self.settings_changed.emit()
+
+    def get_media_midi_binding(self, action: str) -> tuple[int, int] | None:
+        """Return ``(midi_channel, cc)`` for a global media action, or None."""
+        raw = self._data.get("settings", {}).get("media_midi_bindings", {})
+        if not isinstance(raw, dict):
+            return None
+        entry = raw.get(action)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            midi_channel = int(entry["midi_channel"])
+            cc = int(entry["cc"])
+        except (KeyError, TypeError, ValueError):
+            logger.debug("Ignoring malformed media MIDI binding for %s: %s", action, entry)
+            return None
+        return midi_channel, cc
+
+    def set_media_midi_binding(
+        self,
+        action: str,
+        midi_channel: int | None,
+        cc: int | None,
+    ) -> None:
+        """Store or clear a global media MIDI binding.
+
+        Writes only ``settings.media_midi_bindings``. Passing None for either
+        *midi_channel* or *cc* omits the action key.
+        """
+        if action not in MEDIA_MIDI_ACTIONS:
+            logger.debug("Ignoring unknown media MIDI action: %s", action)
+            return
+        settings = self._data.setdefault("settings", {})
+        bindings = settings.get("media_midi_bindings")
+        if not isinstance(bindings, dict):
+            bindings = {}
+        else:
+            bindings = dict(bindings)
+        if midi_channel is None or cc is None:
+            bindings.pop(action, None)
+        else:
+            bindings[action] = {
+                "midi_channel": int(midi_channel),
+                "cc": int(cc),
+            }
+        settings["media_midi_bindings"] = bindings
+        self.save()
         self.settings_changed.emit()
 
     def _migrate(self) -> None:

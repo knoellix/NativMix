@@ -9,7 +9,9 @@ ConfigManager, so this widget stays free of business logic.
 from __future__ import annotations
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -92,6 +94,10 @@ class CrossfaderBar(QWidget):
         self._slider.setRange(0, _XF_RESOLUTION)
         self._slider.setValue(_XF_RESOLUTION // 2)
         self._slider.valueChanged.connect(self._on_slider_changed)
+        # No left→right accent fill: Qt cannot style a true center-balanced
+        # A/B track via stylesheet (sub-page is always left). Neutral groove
+        # + accent handle only — DJ-style crossfader, not a volume bar.
+        self.refresh_theme()
 
         row.addWidget(self._label_a)
         row.addWidget(self._slider, stretch=1)
@@ -286,6 +292,54 @@ class CrossfaderBar(QWidget):
         if turning_off and self._learning:
             self.set_learning(False)
             self.midi_learn_requested.emit()
+
+    def refresh_theme(self) -> None:
+        """Restyle the track without a directional accent fill (theme-aware)."""
+        palette = QApplication.palette()
+        for role in (
+            QPalette.ColorRole.Highlight,
+            QPalette.ColorRole.HighlightedText,
+            QPalette.ColorRole.WindowText,
+            QPalette.ColorRole.Button,
+        ):
+            palette.setColor(QPalette.ColorGroup.Inactive, role, palette.color(QPalette.ColorGroup.Active, role))
+        self._slider.setPalette(palette)
+
+        accent_hex = palette.color(QPalette.ColorRole.Highlight).name()
+        bg_hex = palette.color(QPalette.ColorRole.Button).name()
+        text_color = palette.color(QPalette.ColorRole.WindowText)
+        border_hex = f"rgba({text_color.red()}, {text_color.green()}, {text_color.blue()}, 50)"
+        handle_border = palette.color(QPalette.ColorRole.Highlight).darker(150).name()
+        # Groove / both pages share the same muted fill so the thumb alone
+        # shows position (no L→R volume-style bar).
+        self._slider.setStyleSheet(
+            f"""
+            QSlider::groove:horizontal {{
+                background: {bg_hex};
+                border: 1px solid {border_hex};
+                height: 6px;
+                border-radius: 3px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {bg_hex};
+                border: 1px solid {border_hex};
+                border-radius: 3px;
+            }}
+            QSlider::add-page:horizontal {{
+                background: {bg_hex};
+                border: 1px solid {border_hex};
+                border-radius: 3px;
+            }}
+            QSlider::handle:horizontal {{
+                background: {accent_hex};
+                border: 1px solid {handle_border};
+                width: 14px;
+                height: 14px;
+                margin: -5px 0;
+                border-radius: 8px;
+            }}
+            """
+        )
 
     def _refresh_tooltip(self) -> None:
         if self._learning:

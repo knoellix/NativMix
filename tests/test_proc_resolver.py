@@ -17,6 +17,7 @@ from nativmix.utils.proc_resolver import (
     _resolve_via_path_hints,
     is_generic_pa_name,
     resolve_app_name,
+    resolve_stream_app_name,
 )
 
 
@@ -104,6 +105,25 @@ def test_path_hints_prefers_canary_over_discord(monkeypatch) -> None:
     assert name == "Discord Canary"
 
 
+def test_opt_teams_does_not_match_teamspeak() -> None:
+    assert pr._path_contains_dir("/opt/teams/app", "/opt/teams")
+    assert not pr._path_contains_dir("/opt/teamspeak3/QtWebEngineProcess", "/opt/teams")
+    assert pr._path_contains_dir("/opt/teamspeak3/QtWebEngineProcess", "/opt/teamspeak3")
+
+
+def test_path_hints_teamspeak_not_microsoft_teams(monkeypatch) -> None:
+    provider = MagicMock()
+    provider.check_fd_for_path.return_value = False
+    provider.list_fd_targets.return_value = ["/opt/teamspeak3/QtWebEngineProcess"]
+    monkeypatch.setattr(pr, "_proc_provider", provider)
+
+    name = _resolve_via_path_hints(
+        1,
+        ["/opt/teamspeak3/QtWebEngineProcess", "--type=zygote"],
+    )
+    assert name == "TeamSpeak"
+
+
 def test_resolve_app_name_webrtc_fallback_via_fd(monkeypatch) -> None:
     """Parent walk + FD hint turns WEBRTC VoiceEngine fallback into Discord."""
     provider = MagicMock()
@@ -117,3 +137,35 @@ def test_resolve_app_name_webrtc_fallback_via_fd(monkeypatch) -> None:
     resolve_app_name.cache_clear()
 
     assert resolve_app_name(9999, fallback="WEBRTC VoiceEngine") == "Discord"
+
+
+def test_flatpak_pid_namespace_keeps_firefox_name(monkeypatch) -> None:
+    """Host PID 2 inside NativMix's Flatpak must not rename Firefox to Nativmix."""
+    provider = MagicMock()
+    provider.get_cmdline.return_value = [b"/app/bin/nativmix"]
+    provider.get_environ.return_value = {}
+    provider.get_ppid.return_value = None
+    provider.get_flatpak_app_id.return_value = "net.knoellix.nativmix"
+    provider.check_fd_for_path.return_value = False
+    provider.list_fd_targets.return_value = []
+    monkeypatch.setattr(pr, "_proc_provider", provider)
+    monkeypatch.setattr(pr, "is_flatpak", lambda: True)
+    resolve_app_name.cache_clear()
+
+    assert resolve_app_name(2, fallback="Firefox") == "Nativmix"
+    assert resolve_stream_app_name(2, fallback="Firefox", stream_binary="firefox-bin") == "Firefox"
+
+
+def test_native_install_still_trusts_proc(monkeypatch) -> None:
+    provider = MagicMock()
+    provider.get_cmdline.return_value = [b"/usr/bin/spotify"]
+    provider.get_environ.return_value = {}
+    provider.get_ppid.return_value = None
+    provider.get_flatpak_app_id.return_value = None
+    provider.check_fd_for_path.return_value = False
+    provider.list_fd_targets.return_value = []
+    monkeypatch.setattr(pr, "_proc_provider", provider)
+    monkeypatch.setattr(pr, "is_flatpak", lambda: False)
+    resolve_app_name.cache_clear()
+
+    assert resolve_stream_app_name(42, fallback="WEBRTC VoiceEngine", stream_binary="spotify") == "Spotify"

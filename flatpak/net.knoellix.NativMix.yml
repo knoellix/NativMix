@@ -15,6 +15,7 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.mpris.MediaPlayer2.*
   - --system-talk-name=org.freedesktop.login1
   - --filesystem=home/.config/nativmix:create
   - --filesystem=home/.cache/nativmix:create
